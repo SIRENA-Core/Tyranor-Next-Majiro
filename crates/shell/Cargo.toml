@@ -9,3 +9,6 @@ engine = { path = "../engine" }
 formats = { path = "../formats" }
 vm = { path = "../vm" }
 winit = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }

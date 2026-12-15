@@ -1,66 +1,155 @@
-# ReMajiro
-Rust-compatible implementation of the Majiro Engine
+# Tyranor Next · Majiro
 
-## Features
+[Tyranor Next](https://github.com/SIRENA-Core/Tyranor-Next)（TYN）的 **Majiro 引擎外置宿主**：独立的 Android APK，由 TYN 通过 Intent 显式启动，直接读取自备的 Majiro 游戏目录并运行。宿主不含游戏本体、汉化补丁或存档。
 
-- Runs games built on the Majiro Engine directly from their original game archives
-- One codebase, two backends: native desktop (winit + wgpu) and WebAssembly (wasm32) for in-browser(Chrome) play
-- High-resolution resource patches — drop-in upscaled asset packs at any integer scale (2x, 3x, ...) layered on top of the original game data
-- Script IR patching — translations as annotations over original scripts (IRv1, save-compatible), or structurally modified scripts with automatic address relocation (IRv2, experimental)
-- Save compatibility with the original engine — saves are interchangeable in both directions
-- Per-game build profiles; ships with multi build targets
+| 项 | 说明 |
+| --- | --- |
+| 下载 | [`Tyranor-Next-Majiro.apk`](https://github.com/SIRENA-Core/Tyranor-Next-Majiro/releases/latest/download/Tyranor-Next-Majiro.apk)（固定地址，TYN 直接使用）；历史版本与校验文件见 [Releases](https://github.com/SIRENA-Core/Tyranor-Next-Majiro/releases)（标签 `v<版本>`） |
+| 系统要求 | Android 11（API 30）及以上，`arm64-v8a` 或 `x86_64` |
+| 引擎来源 | 基于 [luoyily/ReMajiro](https://github.com/luoyily/ReMajiro) 的独立维护 Rust 源码分叉（不再同步上游） |
+| 变更记录 | [`CHANGELOG.md`](CHANGELOG.md) |
 
-## Tested Platforms
+玩家可只看[安装与启动](#安装与启动)到[常见问题](#常见问题)。协作者与开发者请先读[仓库规范](AGENTS.md)、[TYN 集成说明](docs/tyn-integration.md)和[本地构建与检查](docs/build.md)。
 
-| Platform | Native | WASM |
-| --- | --- | --- |
-| Windows | ✅ | ✅ |
-| Android | — | ✅ |
-| macOS | — | ✅ |
-| Linux (Ubuntu) | — | ✅ |
+> **验证状态**：Android 宿主为初次改造，尚未在真机或模拟器上逐作实测，当前仅有编译、Rust 单元测试与 JVM 契约测试层面的检查。原 ReMajiro 的验证记录属桌面（Windows 原生）与 WASM 浏览器端，不计入 Android 宿主实测。详见[已验证与未验证作品](#已验证与未验证作品)。
 
-## Tested Games
+## 安装与启动
 
-- 『終わる世界とバースデイ』 (*Owaru Sekai to Birthday* — The end of the world, and happy birthday)
-- 『ルリのかさね ～いもうと物語り～』 (*Ruri no Kasane: Imouto Monogatari*)
-- 『終わる世界と双子座のパラダイス』 (*Owaru Sekai to Futagoza no Paradise*)
+1. 安装 Tyranor Next（主 App 的 Majiro 识别与拉起待接入，约定见 [`docs/tyn-integration.md`](docs/tyn-integration.md#tyn-扫描规则)）与 `Tyranor-Next-Majiro.apk`（TYN 引擎页或上方链接）。宿主**没有桌面图标**，必须由 TYN 以显式 Intent 启动；主 App 接入前可用 `adb am start` 手动调试（示例见[集成说明](docs/tyn-integration.md#手动调试启动)）。
+2. 将合法取得的完整游戏目录放入手机共享存储，避开 `Android/data` 和 `Android/obb`。保留游戏原有目录结构，不必解包 `.arc`；不同发行版分目录放置。
+3. 在 TYN 中添加游戏目录并扫描，确认识别为 Majiro 后点击游戏卡片启动（主 App 接入前的调试方式见上）。
+4. 首次启动按提示授予宿主「所有文件访问」权限，返回后继续启动。
 
-## Getting Started
+### 游戏目录要求
 
-Prerequisites: a stable [Rust](https://rustup.rs) toolchain. The WASM target additionally needs `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` pinned to `0.2.128` (the version the glue ABI is generated against).
+宿主按数据结构校验 Majiro 目录，不依赖目录名或程序名：游戏根目录顶层必须有可读的 Majiro ARC 归档（`MajiroArcV1` / `MajiroArcV2` / `MajiroArcV3`，含分卷）或可读的 `start.mjo`。
 
-### Native (Windows)
+- 入口脚本为 `start.mjo`（散文件或归档内）的 `$init@GLOBAL`，随后进入 `$main@GLOBAL`；启动时预加载 `pic` 与 `yazlib`。
+- 保留游戏原有目录结构与归档分卷，不必解包 `.arc`。
+- 汉化或其他补丁以一级子目录形式提供，子目录内须含 `patch.toml`（多个候选取按名称排序第一个）；支持原 ReMajiro 的 IRv1 / IRv2 翻译、高分图、字体与 FONTCHANGER `hook.ini` 等补丁能力，是否挂载由 `gameLanguage` 决定，见[中文支持与补丁](#中文支持与补丁)。
+- 游戏可自带字体；需要时宿主使用内置 Noto Sans SC Regular（SIL OFL 1.1）显示中文。
+- 宿主仅静态读取归档与补丁数据，不会执行 Windows 可执行程序或加载 DLL。
 
-```sh
+### 触控与外接键盘
+
+- **触摸**：作为指针（鼠标）输入，点按与拖动映射到引擎指针。
+- **返回键**：映射为鼠标右键（打开游戏内菜单或取消）。
+- **外接键盘**：硬件键盘按键透传给引擎。
+
+当前没有屏上快捷栏（`quickBar` 无对应实现），输入与对话框为最小实现，见[已知限制](docs/tyn-integration.md#已知限制)。
+
+## 中文支持与补丁
+
+游戏语言默认为 **自动**（`auto`）。TYN 界面语言（`LOCALE`）只影响宿主提示弹窗（中文 / 日文 / 英文），不改变游戏文本语言。`gameLanguage` 决定是否挂载补丁目录（游戏目录一级子目录中按名称排序第一个含 `patch.toml` 的目录）：
+
+| 取值 | 行为 |
+| --- | --- |
+| `auto`（缺省或无效） | 找到补丁目录并成功加载则挂载；加载失败或没有补丁时回退原版并记日志 |
+| `ja` | 忽略补丁，使用原版数据 |
+| `zh-CN` | 必须存在可加载的补丁目录，否则启动报错并提示缺少可用的中文补丁目录（`patch.toml`） |
+
+- **补丁能力**：沿用原 ReMajiro 的补丁格式——IRv1（在原始脚本上以注解叠加翻译，保持存档兼容）、IRv2（结构化改写脚本并自动重定位地址，实验性）、高分图（任意整数倍 2x、3x…）、字体补丁与 FONTCHANGER `hook.ini`。补丁只读加载，不改写游戏目录。
+- **字体**：游戏自带字体优先；需要时使用宿主内置的 Noto Sans SC Regular（SIL OFL 1.1，见 [`docs/third-party.md`](docs/third-party.md#内置字体)）。
+
+### 存档与数据位置
+
+**换游戏、改设置或移动目录前请先存档。** TYN 在启动时下发设置；游戏进程还在后台而参数或目录变化时，宿主会结束 `:game` 进程并按新参数重启，未保存的剧情进度会丢失。
+
+- 宿主只读游戏目录；普通存档、系统进度（`majiro_system.mss`）、已读标记（`majiro_readmark.mss`）与设置全部保存在宿主私有目录 `filesDir/games/<GAME_KEY>/userdata/` 下，复制游戏文件不会带走存档。
+- `GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])`（24 字符）。自动模式下 `profile` 为 `mjo-` + 12 位 hex，由目录顶层 `.arc` 文件（小写文件名升序，`name_lower + "\0" + 十进制大小 + "\n"` 拼接；无 `.arc` 时用 `start.mjo`）的 SHA-256 前 6 字节生成，指纹只随目录数据变化；但 `GAME_KEY` 仍包含规范路径，移动或重命名游戏目录会切到新存档目录，宿主不迁移。
+- **清除宿主数据或卸载宿主会删除全部存档与设置**，升级请直接覆盖安装，勿先卸载。移回原路径可找回旧存档。
+- 进后台时宿主会落盘一次系统进度。
+- 引擎保留原 ReMajiro 的存档互通能力（桌面 / WASM 端既有能力）；Android 宿主尚未逐作验证导入 PC 原版存档。
+
+## 已验证与未验证作品
+
+可识别、可启动与已适配是不同结论。下表三款作品在原 ReMajiro 中列为 Tested Games，其记录来自 **Windows 原生桌面与 WASM 浏览器端**，不计入 Android 宿主实测；本仓库没有逐作详细验收记录。Android 宿主尚未在真机或模拟器上逐作实测。
+
+支持等级（严格区分**宿主实测**与原项目记录）：
+
+- **未验证**：缺少该版本在 Android 宿主上的运行与实测记录（仅有原项目桌面 / 浏览器记录即属此类）。
+- **实验**：仅在 Android 宿主上验证了识别、资源加载、启动或进入标题画面。
+- **部分**：已在 Android 宿主上验证游戏内实际游玩流程，但仍有适用组件、路线、语言形态、机型或存读档未覆盖，或存在已知缺陷。
+- **完整**：在声明的发行版、语言与设备范围内，原版全部适用组件（UI、文字与输入、音频、存读档及冷重启恢复）均已逐项对照原版验证通过。
+
+| 作品 | 引擎档案 | 原 ReMajiro 记录（桌面 / WASM） | Android 宿主实测等级 | 已知限制 / 未测项 |
+| :--- | :---: | :--- | :---: | :--- |
+| 『終わる世界とバースデイ』 / Owaru Sekai to Birthday | `owarusekai` | 列为 Tested Games；Windows 原生与 WASM 浏览器端有运行记录（原项目口径） | **未验证（待实测）** | Android 未上机；无逐作验收记录、未通关 |
+| 『ルリのかさね ～いもうと物語り～』 / Ruri no Kasane: Imouto Monogatari | `ruri` | 同上 | **未验证（待实测）** | 同上 |
+| 『終わる世界と双子座のパラダイス』 / Owaru Sekai to Futagoza no Paradise | `paradise`（FD） | 同上 | **未验证（待实测）** | 同上 |
+
+三款作品的引擎档案判定见 [`docs/tyn-integration.md`](docs/tyn-integration.md#作品身份与存档)。未知作品依次按显式档案名、已有存档魔数、`.env` 分辨率与 ARC 卷命名启发式判定，默认 `owarusekai` 并记录警告；能否运行以实际启动结果为准。其余未列出的 Majiro 作品一律为 **未验证**。
+
+## 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 安装后桌面找不到图标 | 预期行为。宿主没有桌面启动入口（无 `MAIN` / `LAUNCHER`），须由 Tyranor Next（或调试时 `adb` 显式 Intent）启动。 |
+| 在 TYN 里扫不到游戏或无法拉起 | TYN 主 App 尚未内置 Majiro 识别与拉起（接入约定见 [`docs/tyn-integration.md`](docs/tyn-integration.md#tyn-扫描规则)，主 App 接入待实施）。接入前可用 `adb am start` 手动调试；确认目录在共享存储（非 `Android/data` / `Android/obb`）、已授予宿主「所有文件访问」权限、顶层有可读 `.arc` 或 `start.mjo`。 |
+| 切中文没生效，或强制中文报错 | `auto` 仅在找到含 `patch.toml` 的可加载补丁目录时挂载，否则回退原版并记日志；`zh-CN` 强制要求可加载补丁，缺失时启动报错；`ja` 忽略补丁。 |
+| 文字速度、快捷栏等设置不生效 | Majiro 宿主当前只让 `gameLanguage` 与 `bgmVolume` / `voiceVolume` / `seVolume` 生效（音量为宿主音频主音量）；其余字段按协议校验后只记录不应用，且没有屏上快捷栏。 |
+| 影片没有画面或被跳过 | Android 宿主不依赖 LibVLC，当前没有影片解码后端；影片按引擎既有行为记录日志后跳过。 |
+| 首次启动要求授予文件访问权限 | 宿主需要「所有文件访问」权限才能读取共享存储中的游戏目录，按提示授权后返回即可。 |
+| 移动目录、改设置或卸载后进度丢失 | 存档按 `GAME_KEY` 存于宿主私有目录：升级请直接覆盖勿卸载；移动目录后移回原路径可找回旧档；改设置或换游戏前请先存档，后台改参会重启 `:game` 进程。 |
+
+反馈问题时，请提供游戏发行版、补丁与语言、TYN 与宿主版本、设备型号与 Android 版本、出错前最后一步及提示信息。请勿上传游戏文件、截图、存档或含个人路径的日志。
+
+## 与 Tyranor Next 的约定
+
+宿主与 TYN 之间只通过显式 Intent 和共享存储路径通信，所有外部参数均按不可信输入校验；完整字段校验、`GAME_KEY` 计算、旧键兼容与扫描约定见 [`docs/tyn-integration.md`](docs/tyn-integration.md)。
+
+| 项 | 约定值 / 摘要 |
+| --- | --- |
+| 包名 / `applicationId` | `com.tyranor.next.majiro` |
+| 唯一导出入口（`exported=true`） | `com.tyranor.next.majiro.MajiroLaunchActivity`（无 `MAIN` / `LAUNCHER`，`excludeFromRecents`，`taskAffinity=""`） |
+| 运行 Activity（`exported=false`） | `com.tyranor.next.majiro.MajiroActivity`（独立进程 `:game`，`sensorLandscape`，`launchMode=singleTask`，`meta-data` `lib_name=majiro`） |
+| Intent Action | `com.tyranor.next.majiro.action.RUN` |
+| 标准协议版本 | `PROTOCOL_VERSION = 1`，`ENGINE = majiro`（标准前缀 `com.tyranor.next.extra.*`；旧前缀 `com.tyranor.next.majiro.extra.*` 仅用于手动调试） |
+| 游戏身份 | 自动 `mjo-<12 位 hex>` 或旧参数显式 `PROFILE`；`GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])` |
+| `SETTINGS_JSON` 概览 | JSON 对象：`gameLanguage`（`auto` / `ja` / `zh-CN`）决定是否挂载含 `patch.toml` 的补丁目录；`bgmVolume` / `voiceVolume` / `seVolume`（`0..100`）映射宿主音频主音量；其余协议字段校验后忽略，无快捷栏；除 `gameLanguage` 外缺省保留游戏内现值 |
+| 存档沙盒 | 宿主私有 `filesDir/games/<GAME_KEY>/userdata/`，游戏目录只读 |
+
+## 仓库边界与开发入口
+
+本仓库源自 [luoyily/ReMajiro](https://github.com/luoyily/ReMajiro)，由 SIRENA-Core 独立维护 Rust 引擎源码与 Android 宿主，保留上游署名与版权声明（见 [`NOTICE`](NOTICE)），不再同步上游或向上游推送。
+
+引擎沿用原 ReMajiro 的产物特征：
+
+- 直接运行原版 Majiro 归档：Majiro ARC V1 / V2 / V3（含分卷）、MJO 脚本、RCT / RC8 图像。
+- 一个代码库、双后端：桌面原生（winit + wgpu，Windows 验证）与 WASM 浏览器端（wasm32）；Android 宿主复用同一 Rust 引擎。
+- 高分资源补丁：任意整数倍（2x、3x…）放大素材，叠加在原版数据之上。
+- 脚本 IR 补丁：IRv1（在原始脚本上以注解叠加翻译，保持存档兼容）与 IRv2（结构化改写脚本并自动重定位地址，实验性）；另有字体补丁与 FONTCHANGER `hook.ini`。
+- 与原版引擎的存档互通（双向，原 ReMajiro 能力）与按作品的行为档案（`owarusekai` / `ruri` / `paradise`）。
+
+目录导航：
+
+- **核心规范与流程**：[仓库规范（`AGENTS.md`）](AGENTS.md) · [本地构建与检查（`docs/build.md`）](docs/build.md) · [TYN 集成说明（`docs/tyn-integration.md`）](docs/tyn-integration.md) · [第三方组件（`docs/third-party.md`）](docs/third-party.md) · [Majiro Emulator 对齐方案（`docs/majiro-emulator-alignment-plan.md`）](docs/majiro-emulator-alignment-plan.md)
+- `crates/formats/`：Majiro ARC / MJO / RCT / RC8 / SAV / MSS 解析
+- `crates/vm/`：脚本虚拟机与执行器
+- `crates/engine/`：VFS 与补丁挂载、行为档案、渲染、音频、文本与存储
+- `crates/shell/`：游戏会话与帧驱动
+- `crates/owarusekai/`、`crates/ruri/`、`crates/paradise/`：桌面程序入口（二进制 `owarusekai`、`ruri`、`paradise`）
+- `crates/platform-desktop/`、`crates/platform-web/`：桌面（winit + wgpu）与 WASM 浏览器后端
+- `android/`、`crates/android/`：Android 宿主工程与原生库（包 `majiro-android`，`libmajiro.so`）
+- `tools/`：`build-android.ps1`、`build-android.sh`、`build-font.py`、`run_checks.py`、`perf_baseline.py`
+- `docs/`：集成、构建、第三方文档与对齐方案（`majiro-emulator-alignment-plan.md` 保留不动）
+
+### 桌面与 WASM 入口（原 ReMajiro 能力保留）
+
+```bash
 cargo build --release --bin owarusekai --bin ruri --bin paradise
-```
-
-### WebAssembly
-
-```sh
 cargo build --release --target wasm32-unknown-unknown -p platform-web
 wasm-bindgen target/wasm32-unknown-unknown/release/platform_web.wasm --out-dir web/pkg --target web
 ```
 
-The browser front-end shell lives in `web/` (`index.html`, `main.js`, `worker.js`); the `wasm-bindgen` output above lands in `web/pkg/`.
+WASM 前端位于 `web/`（`index.html`、`main.js`、`worker.js`），需要与 `wasm-bindgen` 0.2.128 匹配的 glue 和跨源隔离（COOP/COEP）环境才能使用 `SharedArrayBuffer`；`python_scripts/dev_server.py` 是附带响应头的参考开发服务器（`pip install fastapi uvicorn && python python_scripts/dev_server.py --port 8000`）。完整检查与 Android 构建见 [`docs/build.md`](docs/build.md)。
 
-The browser build requires cross-origin isolation (COOP/COEP headers) so that `SharedArrayBuffer` is available. `python_scripts/dev_server.py` is a minimal reference server that adds them:
+## 构建与发布
 
-```sh
-pip install fastapi uvicorn
-python python_scripts/dev_server.py --port 8000
-```
+- **本地构建与检查**：前置工具链（JDK 17、Rust stable 与双 Android target、cargo-ndk 4.1.2、SDK platform 36、build-tools 36.0.0、NDK 27.3.13750724）、串行执行约束与命令见 [`docs/build.md`](docs/build.md)。本地仅用调试签名，并存测试不得卸载正式宿主。
+- **CI**：推送 `main` 触发 [`.github/workflows/build.yml`](.github/workflows/build.yml) 常规检查与构建（Windows 契约测试与桌面构建、WASM、Android 双架构 APK）；本仓库不含样本排序脚本，文档改动以 `git diff --check` 与人工核对为准。
+- **正式发布**：须另获明确授权，从 `main` 手动触发 **Build and test** 工作流并传入未使用的 `v<主版本>.<次版本>.<修订号>` 标签（详见 [`docs/build.md#发布边界`](docs/build.md#发布边界)），核对 `versionCode`、`versionName` 与 [`CHANGELOG.md`](CHANGELOG.md) 对应版本段，发布 `Tyranor-Next-Majiro.apk`、`SHA256SUMS.txt`、`LICENSE`、`NOTICE`。
 
-Pre-built server binaries for common platforms may be provided later. IR and patch creation tools live in the separate [ReMajiroTools](https://github.com/luoyily/ReMajiroTools) repository.
+## 许可
 
-## Legal Disclaimer
-
-**Non-affiliation.** This project is an independent open-source reimplementation. It is not affiliated with, endorsed by, or sponsored by the original publishers or rights holders in any way.
-
-**Trademarks.** All trademarks, logos, and brand names are the property of their respective owners. The names used here are referenced solely for compatibility identification and educational purposes, and fall under descriptive fair use.
-
-**No copyrighted assets included.** This repository contains only source code written from scratch. It does not include, and must not be distributed with, any copyrighted game assets (audio, images, scripts, or proprietary binaries).
-
-**Requirements to run.** To use this engine to play a game, you must possess a legally obtained copy of the original game (e.g. original physical media or an official digital download).
-
-**Purpose.** This project is intended for technical research, software preservation, and educational purposes only. It must not be used for commercial purposes. The developers assume no responsibility for any actions taken by users of this software.
+本仓库继续采用 [AGPL-3.0](LICENSE)（661 行全文，不得删改或换协议），保留上游署名、作者版权与[来源与版权声明（`NOTICE`）](NOTICE)；第三方组件与内置字体许可见 [`docs/third-party.md`](docs/third-party.md)。本软件是与游戏引擎兼容的独立实现，与游戏发行商、权利人无关联；不包含游戏本体、补丁或存档，使用者需自备合法取得的游戏数据；相关作品与商标归各自权利人所有。

@@ -1,0 +1,64 @@
+NOTICE
+======
+
+本文件说明本仓库的来源、版权归属与许可，与 LICENSE（GNU Affero General Public License
+version 3，全文 661 行）具有同等效力；两者冲突时以 LICENSE 为准。
+
+1. 许可
+-------
+本仓库整体以 GNU Affero General Public License v3.0（AGPL-3.0）发布。
+LICENSE 全文必须原样保留，不得删除、替换或缩减为其它协议。
+分发本仓库或其衍生作品（含以网络服务方式提供）时，须同样以 AGPL-3.0 提供完整对应源码。
+
+2. 上游与原始版权
+----------------
+本项目基于 ReMajiro —— Majiro 引擎的 Rust 兼容实现，
+原始项目地址：https://github.com/luoyily/ReMajiro
+
+上游作者（luoyily 及 ReMajiro 的其他贡献者）的著作权与版权声明归其各自作者所有。
+本仓库保留上游的作者署名与版权声明，版权归各作者所有，不替换或移除署名。
+本仓库中源自上游的代码继续受 AGPL-3.0 约束。
+
+3. 维护方式
+----------
+本仓库由 SIRENA-Core 独立维护。
+- 不再与上游同步（不 rebase、不 merge 上游新提交）。
+- 不再以补丁形式修改上游；与上游不同的行为直接在本仓库实现。
+- 不向上游仓库推送代码、不提交 Pull Request、不提 issue。
+
+如需上游版本，请直接使用上游仓库；本仓库的行为与上游可能存在差异。
+
+4. 本分支的改动范围
+------------------
+相对上游，本分支新增以下实现（Android 宿主为初次改造，尚未在真机或模拟器上实测：
+当前仅有编译、单元测试与 JVM 契约测试层面的检查，详见 docs/tyn-integration.md）：
+- Android 外置宿主层：`android/`、`crates/android/`，入口组件 `.MajiroLaunchActivity`，
+  供 Tyranor Next 以外部 APK 引擎拉起；内置字体与打包脚本见 `tools/`。
+- 与 Tyranor Next 的启动协议常量、游戏身份推导与存档目录约定，见 `docs/tyn-integration.md`。
+- 引擎格式、补丁与行为档案的后续修正（保留原 ReMajiro 的桌面与 WASM 后端能力）。
+
+桌面（winit + wgpu）与 WASM 后端的既有行为保持不变。
+
+5. 第三方组件
+------------
+Rust 依赖（winit、wgpu、serde、encoding_rs、fontdue、cpal、symphonia、wasm-bindgen 等）
+按各自 crate 的许可分发，其许可与版权归各自作者；构建产物中的许可清单以各依赖自带声明为准。
+本仓库不包含任何游戏资源、游戏数据、补丁或签名私钥；随附开源字体见第 8 节，
+其余第三方组件见 docs/third-party.md。
+
+6. 游戏数据与商标
+----------------
+本软件是与游戏引擎兼容的独立实现，不包含、不分发任何游戏本体、剧本、图像、音频、
+视频或存档数据，也不附带任何解密后的游戏素材。相关作品与商标归其各自权利人所有。
+使用者需自备合法取得的游戏数据。
+
+7. 状态声明
+----------
+当前版本为 `0.1.0`（versionCode 3），属开发中状态，未正式发布、未正式签名。
+Android 宿主尚未在真机或模拟器上运行验证；桌面与 WASM 端的既有验证记录属于原 ReMajiro
+项目，不构成对 Android 宿主或全部兼容性的承诺。
+
+8. 内置字体
+----------
+Android 版本随附 Noto Sans SC Regular（SIL OFL 1.1），版权与授权见字体旁的 OFL.txt，
+来源、固定版本和可复现生成方式见 docs/third-party.md。它不是游戏资源。

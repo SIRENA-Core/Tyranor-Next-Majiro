@@ -764,7 +764,9 @@ pub struct Renderer {
     pub gpu: GpuContext,
     internal_w: u32,
     internal_h: u32,
-    surface: wgpu::Surface<'static>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    surface: Option<wgpu::Surface<'static>>,
     surface_config: wgpu::SurfaceConfiguration,
     quads: Vec<Quad>,
     movie_overlay: Option<MovieOverlay>,
@@ -864,9 +866,18 @@ impl Renderer {
                     ),
             )
             .expect("no suitable GPU adapter");
-        Self::from_adapter(adapter, surface, size, presentation, profile, internal_size)
+        Self::from_adapter(
+            instance,
+            adapter,
+            surface,
+            size,
+            presentation,
+            profile,
+            internal_size,
+        )
     }
     pub fn from_adapter(
+        instance: &wgpu::Instance,
         adapter: wgpu::Adapter,
         surface: wgpu::Surface<'static>,
         size: winit::dpi::PhysicalSize<u32>,
@@ -891,6 +902,8 @@ impl Renderer {
         Self::assemble(
             gpu,
             adapter_info,
+            instance.clone(),
+            adapter,
             surface,
             surface_format,
             alpha_mode,
@@ -902,6 +915,7 @@ impl Renderer {
         )
     }
     pub async fn from_adapter_async(
+        instance: &wgpu::Instance,
         adapter: wgpu::Adapter,
         surface: wgpu::Surface<'static>,
         size: winit::dpi::PhysicalSize<u32>,
@@ -927,6 +941,8 @@ impl Renderer {
         Self::assemble(
             gpu,
             adapter_info,
+            instance.clone(),
+            adapter,
             surface,
             surface_format,
             alpha_mode,
@@ -941,6 +957,8 @@ impl Renderer {
     fn assemble(
         gpu: GpuContext,
         adapter_info: wgpu::AdapterInfo,
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
         surface: wgpu::Surface<'static>,
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
@@ -1032,7 +1050,9 @@ impl Renderer {
             gpu,
             internal_w: internal_size.0,
             internal_h: internal_size.1,
-            surface,
+            instance,
+            adapter,
+            surface: Some(surface),
             surface_config,
             quads: Vec::new(),
             movie_overlay: None,
@@ -1082,7 +1102,43 @@ impl Renderer {
         );
         self.surface_config.width = w;
         self.surface_config.height = h;
-        self.surface.configure(&self.gpu.device, &self.surface_config);
+        if let Some(surface) = self.surface.as_ref() {
+            surface.configure(&self.gpu.device, &self.surface_config);
+        }
+    }
+    /// Android destroys the native surface on suspend; keep GPU caches and VM state alive.
+    pub fn suspend_surface(&mut self) {
+        self.surface = None;
+    }
+    pub fn resume_surface(
+        &mut self,
+        window: Arc<winit::window::Window>,
+    ) -> Result<(), String> {
+        let surface = self
+            .instance
+            .create_surface(window)
+            .map_err(|error| format!("create surface: {error}"))?;
+        let caps = surface.get_capabilities(&self.adapter);
+        if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
+            return Err(format!("new surface is not supported by the adapter: {caps:?}"));
+        }
+        if !caps.formats.contains(&self.surface_config.format) {
+            return Err(format!(
+                "new surface does not support format {:?}: available {:?}",
+                self.surface_config.format, caps.formats
+            ));
+        }
+        if !caps.alpha_modes.contains(&self.surface_config.alpha_mode) {
+            self.surface_config.alpha_mode = caps.alpha_modes[0];
+        }
+        surface.configure(&self.gpu.device, &self.surface_config);
+        self.surface = Some(surface);
+        eprintln!(
+            "[GPU] surface resumed {}x{} format={:?} alpha={:?}",
+            self.surface_config.width, self.surface_config.height,
+            self.surface_config.format, self.surface_config.alpha_mode
+        );
+        Ok(())
     }
     pub fn record_runtime_cpu(&mut self, timings: RuntimeCpuTimings) {
         if self.profiler.is_some() {
@@ -4185,6 +4241,9 @@ impl Renderer {
         }
     }
     pub fn draw_frame(&mut self) {
+        if self.surface.is_none() {
+            return;
+        }
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
@@ -4224,10 +4283,13 @@ impl Renderer {
             .and_then(|profiler| profiler.begin_gpu_frame(frame_id));
         let draw_started = self.profiler.as_ref().map(|_| Instant::now());
         let surface_started = self.profiler.as_ref().map(|_| Instant::now());
-        let output = match self.surface.get_current_texture() {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
+        let output = match surface.get_current_texture() {
             Ok(o) => o,
-            Err(wgpu::SurfaceError::Lost) => {
-                self.surface.configure(&self.gpu.device, &self.surface_config);
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                surface.configure(&self.gpu.device, &self.surface_config);
                 return;
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {

@@ -556,6 +556,16 @@ impl GameSession {
     pub fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(winit::dpi::PhysicalSize::new(width, height));
     }
+    /// Android destroys the native surface on suspend; VM and GPU caches stay alive.
+    pub fn suspend_surface(&mut self) {
+        self.renderer.suspend_surface();
+    }
+    pub fn resume_surface(
+        &mut self,
+        window: std::sync::Arc<winit::window::Window>,
+    ) -> Result<(), String> {
+        self.renderer.resume_surface(window)
+    }
     pub fn persist_and_quit(&mut self) -> bool {
         self.vm.persist_system_state(self.host.as_mut())
     }

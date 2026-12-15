@@ -317,6 +317,10 @@ impl ArcIndex {
     pub fn entry_count(&self) -> usize {
         self.files.len()
     }
+    /// 成员名（已转小写，与 `find_name` 的查找键一致），顺序不保证。
+    pub fn entry_names(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
     pub fn version(&self) -> ArcVersion {
         self.version
     }

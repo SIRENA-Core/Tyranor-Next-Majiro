@@ -178,6 +178,7 @@ impl EngineWorker {
         self.canvas.set_width(canvas_w);
         self.canvas.set_height(canvas_h);
         let renderer = Renderer::from_adapter_async(
+                &instance,
                 adapter,
                 surface,
                 winit::dpi::PhysicalSize::new(canvas_w, canvas_h),

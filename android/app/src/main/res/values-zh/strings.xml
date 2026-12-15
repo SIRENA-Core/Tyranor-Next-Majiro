@@ -1,0 +1,17 @@
+<resources>
+    <string name="launch_from_tyn">请从 Tyranor Next 启动游戏。</string>
+    <string name="invalid_protocol">Majiro 启动请求须使用协议版本 1。</string>
+    <string name="update_required">请更新 Majiro 宿主后再启动游戏。</string>
+    <string name="wrong_engine">启动请求指定了其他引擎。</string>
+    <string name="missing_directory">缺少有效的游戏目录 GAME_DIR。</string>
+    <string name="shared_storage_required">游戏目录必须位于可共享存储中。</string>
+    <string name="storage_permission">Majiro 需要读取游戏目录。请允许“所有文件访问权限”，随后返回。</string>
+    <string name="open_settings">去设置</string>
+    <string name="unreadable_directory">无法读取游戏目录或缺少 Majiro 游戏数据（.arc / start.mjo）</string>
+    <string name="key_mismatch">GAME_KEY 与游戏目录不匹配。</string>
+    <string name="save_dir_failed">无法创建存档目录。</string>
+    <string name="font_install_failed">无法安装内置字体。</string>
+    <string name="launch_failed">Majiro 启动失败</string>
+    <string name="return_to_tyn">返回 TYN</string>
+    <string name="engine_error">Majiro 引擎错误</string>
+</resources>

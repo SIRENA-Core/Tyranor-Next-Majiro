@@ -1,0 +1,17 @@
+<resources>
+    <string name="launch_from_tyn">Launch this game from Tyranor Next.</string>
+    <string name="invalid_protocol">The Majiro request must use protocol version 1.</string>
+    <string name="update_required">Update the Majiro host to launch this game.</string>
+    <string name="wrong_engine">The request is for a different engine.</string>
+    <string name="missing_directory">GAME_DIR is missing or invalid.</string>
+    <string name="shared_storage_required">Select a game directory on shared storage.</string>
+    <string name="storage_permission">Majiro needs to read the game directory. Allow access to all files, then return.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="unreadable_directory">Cannot read the game directory or Majiro game data (.arc / start.mjo) is missing.</string>
+    <string name="key_mismatch">GAME_KEY does not match the game directory.</string>
+    <string name="save_dir_failed">Cannot create the save directory.</string>
+    <string name="font_install_failed">Cannot install the bundled font.</string>
+    <string name="launch_failed">Majiro launch failed</string>
+    <string name="return_to_tyn">Return to TYN</string>
+    <string name="engine_error">Majiro engine error</string>
+</resources>

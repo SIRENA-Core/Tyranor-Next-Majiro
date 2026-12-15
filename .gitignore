@@ -1,1 +1,15 @@
 /target
+**/.gradle/
+**/build/
+/android/app/src/main/jniLibs/
+/local.properties
+**/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.log
+/userdata/
+/evidence/
+__pycache__/
+/.local/
