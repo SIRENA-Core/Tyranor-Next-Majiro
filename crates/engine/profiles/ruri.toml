@@ -1,0 +1,13 @@
+[game.ruri]
+bin_name = "ruri"
+title = "ルリのかさね ～いもうと物語り～"
+internal_w = 1280
+internal_h = 720
+sav = "v105"
+save_generation = 105
+arc_priority = ["update", "fastdata", "scenario", "data", "slowdata", "stream", "voice"]
+preload_scripts = ["pic", "yazlib"]
+entry_script = "start"
+entry_label = "$init@GLOBAL"
+hot_reset_hash = 0x38579896
+default_rct_key_hash = 0x9CACE44B

@@ -1,0 +1,24 @@
+# 游戏档案数据：资源/启动层字段 + 行为档案代际。
+# 与 crates/engine/src/profile.rs 的静态记录同源（单测校验），运行时可用 GameProfile::load_table() 解析。
+[game.owarusekai]
+bin_name = "owarusekai"
+title = "The end of the world, and happy birthday"
+internal_w = 1024
+internal_h = 576
+sav = "v103"
+save_generation = 103
+preload_scripts = ["pic", "yazlib"]
+entry_script = "start"
+entry_label = "$init@GLOBAL"
+hot_reset_hash = 0x38579896
+default_rct_key_hash = 0x9CACE44B
+gameplay_flags = { title_extra_shown_flag = 0xF675D029, ending_unlock_flags = [0x39996E89, 0x926D4255, 0x748D613E, 0x425C1C5C, 0xE0CAAF5B] }
+
+# 可选行为覆盖（缺省按 save_generation 从 EngineControls::defaults_for_generation 推导）：
+# [game.owarusekai.controls]
+# numeric = "sse32"
+# [game.owarusekai.controls.audio]
+# extensions = [".ogg", ".wav"]
+# [game.owarusekai.controls.graphics]
+# extcopy_color_bytes = 3
+# indexed_extcopy = false

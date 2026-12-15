@@ -1,0 +1,13 @@
+[game.paradise]
+bin_name = "paradise"
+title = "終わる世界と双子座のパラダイス"
+internal_w = 1024
+internal_h = 576
+sav = "v104"
+save_generation = 104
+arc_priority = ["update", "fastdata", "scenario", "data", "slowdata", "stream", "voice"]
+preload_scripts = ["pic", "yazlib"]
+entry_script = "start"
+entry_label = "$init@GLOBAL"
+hot_reset_hash = 0x38579896
+default_rct_key_hash = 0x9CACE44B

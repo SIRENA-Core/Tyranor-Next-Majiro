@@ -1,0 +1,2265 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use fontdue::{Font, FontSettings};
+use vm::host::TextRenderAction;
+use vm::text::{tokenize, ControlCode, ControlCodeKind, TextToken};
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FontoutBox {
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub alignment: Option<i32>,
+}
+pub struct TextRenderResult {
+    pub changed: bool,
+    pub action: TextRenderAction,
+    pub presentation: Option<PresentationText>,
+    pub console_rect: Option<[i32; 4]>,
+}
+pub struct PresentationText {
+    pub physical_x: i32,
+    pub physical_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+#[derive(Debug, Clone)]
+struct FontStyle {
+    size: i32,
+    width: i32,
+    line_height: i32,
+    flags: i32,
+    foreground: u32,
+    background: i32,
+    face: Vec<u8>,
+}
+impl Default for FontStyle {
+    // Emulator fontout fresh node: MS Gothic, 20px, half-width 10, step 25.
+    fn default() -> Self {
+        Self {
+            size: 20,
+            width: 10,
+            line_height: 25,
+            flags: 0,
+            foreground: 0x00FF_FFFF,
+            background: -1,
+            face: vec![
+                0x82, 0x6C, 0x82, 0x72, 0x20, 0x83, 0x53, 0x83, 0x56, 0x83, 0x62, 0x83,
+                0x4E,
+            ],
+        }
+    }
+}
+impl FontStyle {
+    // Emulator console initial spec `{'',24,12,38}` with shadow 0 (black drop).
+    fn console_default() -> Self {
+        Self {
+            size: 24,
+            width: 12,
+            line_height: 38,
+            flags: 0,
+            foreground: 0x00FF_FFFF,
+            background: 0,
+            face: Vec::new(),
+        }
+    }
+    fn set_dialog_font(
+        &mut self,
+        size: i32,
+        width: i32,
+        line_height: i32,
+        flags: i32,
+        face: &[u8],
+        legacy: bool,
+    ) {
+        let height = if legacy && size == -1 { 20 } else { size };
+        let size = if legacy || height != -1 { height } else { self.size };
+        if size != -1 {
+            self.size = size;
+        }
+        let effective_size = self.size;
+        self.width = if width == -1 {
+            trunc_i32(i64::from(effective_size) / 2).max(1)
+        } else if width >= 0 {
+            width
+        } else {
+            self.width
+        };
+        if legacy {
+            if line_height == -1 {
+                self.line_height = trunc_i32(i64::from(size) * 5 / 4);
+            } else {
+                self.line_height = line_height;
+            }
+            self.flags = if flags == -1 { 0 } else { flags };
+        } else {
+            if line_height != -1 {
+                self.line_height = line_height;
+            }
+            if flags != -1 {
+                self.flags = flags;
+            }
+        }
+        let face = c_bytes(face);
+        if !face.is_empty() {
+            self.face = face.to_vec();
+        }
+    }
+    fn set_fontout_style(
+        &mut self,
+        size: i32,
+        width: i32,
+        line_height: i32,
+        flags: i32,
+        face: &[u8],
+        legacy: bool,
+    ) {
+        self.face = c_bytes(face).to_vec();
+        self.size = size;
+        if legacy {
+            self.width = if width == -1 {
+                trunc_i32(i64::from(size) / 2)
+            } else {
+                width
+            };
+            self.line_height = if line_height == -1 {
+                trunc_i32(i64::from(size.wrapping_mul(5)) / 4)
+            } else {
+                line_height
+            };
+            self.flags = flags;
+        } else {
+            if width != -1 {
+                self.width = width;
+            }
+            if line_height != -1 {
+                self.line_height = line_height;
+            }
+            self.flags = flags;
+        }
+    }
+    fn effective_line_height(&self) -> i32 {
+        if self.line_height > 0 {
+            self.line_height
+        } else {
+            ((self.size.max(1) as f32) * 1.25).ceil() as i32
+        }
+    }
+    fn is_mingcho(&self) -> bool {
+        let (face, _, _) = encoding_rs::SHIFT_JIS.decode(&self.face);
+        face.contains("明朝")
+    }
+}
+#[derive(Clone, Copy)]
+struct PendingGlyph {
+    ch: char,
+    x: i32,
+    y: i32,
+    size: f32,
+    horizontal_scale: f32,
+    vertical_scale: f32,
+    advance: i32,
+    foreground: u32,
+    background: i32,
+    pseudo_bold: bool,
+    page_index: u32,
+}
+#[derive(Clone)]
+struct DialogSnapshot {
+    target_page: u32,
+    base_x: i32,
+    base_y: i32,
+    box_width: i32,
+    box_height: i32,
+    x: i32,
+    y: i32,
+    style: FontStyle,
+}
+struct DialogueState {
+    target_page: u32,
+    base_x: i32,
+    base_y: i32,
+    box_width: i32,
+    box_height: i32,
+    x: i32,
+    y: i32,
+    style: FontStyle,
+    saved: Option<DialogSnapshot>,
+    pending: Vec<PendingGlyph>,
+    clear_before_render: bool,
+    last_ink_bounds: Option<(i32, i32, i32, i32)>,
+    visible_bounds: Option<(i32, i32, i32, i32)>,
+    layout_page: u32,
+    awaiting_page_clear: bool,
+    final_cursor: Option<(i32, i32)>,
+}
+impl Default for DialogueState {
+    fn default() -> Self {
+        Self {
+            target_page: 0,
+            base_x: 70,
+            base_y: 400,
+            box_width: 640,
+            box_height: 480,
+            x: 70,
+            y: 400,
+            style: FontStyle::console_default(),
+            saved: None,
+            pending: Vec::new(),
+            clear_before_render: false,
+            last_ink_bounds: None,
+            visible_bounds: None,
+            layout_page: 0,
+            awaiting_page_clear: false,
+            final_cursor: None,
+        }
+    }
+}
+impl DialogueState {
+    fn snapshot(&self) -> DialogSnapshot {
+        DialogSnapshot {
+            target_page: self.target_page,
+            base_x: self.base_x,
+            base_y: self.base_y,
+            box_width: self.box_width,
+            box_height: self.box_height,
+            x: self.x,
+            y: self.y,
+            style: self.style.clone(),
+        }
+    }
+    fn restore(&mut self, snapshot: DialogSnapshot) {
+        self.target_page = snapshot.target_page;
+        self.base_x = snapshot.base_x;
+        self.base_y = snapshot.base_y;
+        self.box_width = snapshot.box_width;
+        self.box_height = snapshot.box_height;
+        self.x = snapshot.x;
+        self.y = snapshot.y;
+        self.style = snapshot.style;
+    }
+    fn overflow_limit(&self) -> i32 {
+        self.base_y
+            .saturating_add(self.box_height)
+            .saturating_sub(self.style.size.max(1))
+    }
+    fn newline(&mut self) {
+        self.x = self.base_x;
+        self.y = self.y.saturating_add(self.style.effective_line_height());
+        if self.box_height > 0 && self.y > self.overflow_limit() {
+            self.layout_page = self.layout_page.saturating_add(1);
+            self.x = self.base_x;
+            self.y = self.base_y;
+        }
+    }
+    fn check_chunk_overflow(&mut self) {
+        if self.box_height > 0 && self.y > self.overflow_limit() && self.y != self.base_y {
+            self.layout_page = self.layout_page.saturating_add(1);
+            self.x = self.base_x;
+            self.y = self.base_y;
+        }
+    }
+}
+#[derive(Clone)]
+struct FontoutState {
+    page: u32,
+    x: i32,
+    y: i32,
+    style: FontStyle,
+}
+impl Default for FontoutState {
+    fn default() -> Self {
+        Self {
+            page: 0,
+            x: 0,
+            y: 0,
+            style: FontStyle::default(),
+        }
+    }
+}
+#[derive(Clone)]
+struct RasterGlyph {
+    width: usize,
+    height: usize,
+    xmin: i32,
+    ymin: i32,
+    mask: Vec<u8>,
+}
+pub type TextTraceState = (
+    bool,
+    Option<(i32, i32, i32, i32)>,
+    Option<(i32, i32, i32, i32)>,
+    usize,
+    (i32, i32),
+);
+pub struct TextRenderer {
+    fonts: Vec<Font>,
+    font_source: Option<PathBuf>,
+    dialogue: DialogueState,
+    fontout: HashMap<u32, Vec<FontoutState>>,
+    legacy_font_defaults: bool,
+    font_bold: bool,
+    default_pseudo_bold: bool,
+    font_anti: bool,
+    glyph_cache: HashMap<GlyphRasterKey, std::sync::Arc<RasterGlyph>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphRasterKey {
+    font: usize,
+    ch: char,
+    size: u32,
+    horizontal_scale: u32,
+    vertical_scale: u32,
+    raster_scale: u32,
+    anti: bool,
+    dilate: bool,
+}
+const GLYPH_CACHE_CAP: usize = 2048;
+impl TextRenderer {
+    pub fn disabled() -> Self {
+        Self::from_fonts(Vec::new(), None)
+    }
+    pub fn load(requested: Option<&Path>) -> Result<Self, String> {
+        Self::load_with_fallbacks(requested, &[])
+    }
+    /// Loads fonts in priority order: user/patch fonts first, then the requested
+    /// (game/CLI) font, then a best-effort system fallback.
+    pub fn load_with_fallbacks(
+        requested: Option<&Path>,
+        fallbacks: &[PathBuf],
+    ) -> Result<Self, String> {
+        let game = requested.and_then(|path| resolve_font_path(Some(path)));
+        let paths = merge_font_paths(fallbacks, game, resolve_font_path(None));
+        if paths.is_empty() {
+            return Err(
+                requested.map_or_else(
+                    || {
+                        "no usable CJK system font found; pass --font <TTF/TTC>"
+                            .to_string()
+                    },
+                    |path| format!("font file does not exist: {}", path.display()),
+                ),
+            );
+        }
+        let primary = paths[0].clone();
+        let mut fonts = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
+            fonts
+                .push(
+                    Font::from_bytes(bytes, FontSettings::default())
+                        .map_err(|e| {
+                            format!("failed to parse font {}: {e}", path.display())
+                        })?,
+                );
+        }
+        Ok(Self::from_fonts(fonts, Some(primary)))
+    }
+    /// Loads ordered font bytes without a designated fallback: entries are
+    /// looked up from first to last. With `system_fallback` a best-effort system
+    /// font is appended after all supplied fonts.
+    pub fn from_ordered_font_bytes(
+        font_bytes: Vec<Vec<u8>>,
+        system_fallback: bool,
+    ) -> Result<Self, String> {
+        let mut fonts = Vec::with_capacity(font_bytes.len() + 1);
+        for (index, bytes) in font_bytes.into_iter().enumerate() {
+            let font = Font::from_bytes(bytes, FontSettings::default()).map_err(|e| {
+                if index == 0 {
+                    format!("failed to parse primary font: {e}")
+                } else {
+                    format!("failed to parse fallback font {}: {e}", index - 1)
+                }
+            })?;
+            fonts.push(font);
+        }
+        if system_fallback {
+            if let Some(path) = resolve_font_path(None) {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                        fonts.push(font);
+                    }
+                }
+            }
+        }
+        Ok(Self::from_fonts(fonts, None))
+    }
+    pub fn from_font_bytes(
+        primary: Vec<u8>,
+        fallbacks: Vec<Vec<u8>>,
+    ) -> Result<Self, String> {
+        let mut bytes_list = Vec::with_capacity(1 + fallbacks.len());
+        bytes_list.push(primary);
+        bytes_list.extend(fallbacks);
+        Self::from_ordered_font_bytes(bytes_list, false)
+    }
+    pub fn prepend_font_bytes(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|error| format!("failed to parse font: {error}"))?;
+        self.fonts.insert(0, font);
+        self.glyph_cache.clear();
+        Ok(())
+    }
+    fn from_fonts(fonts: Vec<Font>, font_source: Option<PathBuf>) -> Self {
+        Self {
+            fonts,
+            font_source,
+            dialogue: DialogueState::default(),
+            fontout: HashMap::new(),
+            legacy_font_defaults: true,
+            font_bold: crate::diag::env_knob_bool("OSTB_FONT_BOLD", false),
+            default_pseudo_bold: false,
+            font_anti: crate::diag::env_knob_bool("OSTB_FONT_ANTI", true),
+            glyph_cache: HashMap::new(),
+        }
+    }
+    pub fn set_legacy_font_defaults(&mut self, legacy: bool) {
+        self.legacy_font_defaults = legacy;
+    }
+    pub fn set_font_weight(&mut self, weight: u16) {
+        self.set_default_pseudo_bold(crate::fontpatch::weight_is_bold(weight));
+    }
+    pub fn set_default_pseudo_bold(&mut self, bold: bool) {
+        if self.default_pseudo_bold != bold {
+            self.default_pseudo_bold = bold;
+            self.glyph_cache.clear();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn default_pseudo_bold(&self) -> bool {
+        self.default_pseudo_bold
+    }
+    #[cfg(test)]
+    pub(crate) fn font_count(&self) -> usize {
+        self.fonts.len()
+    }
+    pub fn font_source(&self) -> Option<&Path> {
+        self.font_source.as_deref()
+    }
+    pub fn font_size(&self) -> i32 {
+        self.dialogue.style.size
+    }
+    pub fn line_height(&self) -> i32 {
+        self.dialogue.style.effective_line_height()
+    }
+    pub fn target_page(&self) -> u32 {
+        self.dialogue.target_page
+    }
+    pub fn cursor(&self) -> (i32, i32) {
+        (self.dialogue.x, self.dialogue.y)
+    }
+    pub fn last_ink_bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        self.dialogue.last_ink_bounds
+    }
+    pub fn trace_state(&self) -> TextTraceState {
+        (
+            self.dialogue.clear_before_render,
+            self.dialogue.last_ink_bounds,
+            self.dialogue.visible_bounds,
+            self.dialogue.pending.len(),
+            (self.dialogue.x, self.dialogue.y),
+        )
+    }
+    pub fn configure(
+        &mut self,
+        page: u32,
+        base_x: i32,
+        base_y: i32,
+        box_width: i32,
+        box_height: i32,
+    ) {
+        self.dialogue.target_page = page;
+        self.dialogue.base_x = base_x;
+        self.dialogue.base_y = base_y;
+        self.dialogue.box_width = box_width;
+        self.dialogue.box_height = box_height;
+        self.dialogue.x = base_x;
+        self.dialogue.y = base_y;
+    }
+    pub fn set_font(
+        &mut self,
+        size: i32,
+        width: i32,
+        line_height: i32,
+        flags: i32,
+        face: &[u8],
+    ) {
+        self.dialogue.style.set_dialog_font(
+            size,
+            width,
+            line_height,
+            flags,
+            face,
+            self.legacy_font_defaults,
+        );
+    }
+    pub fn set_colors(&mut self, foreground: u32, background: i32) {
+        self.dialogue.style.foreground = foreground;
+        self.dialogue.style.background = background;
+    }
+    pub fn set_position(&mut self, x: i32, y: i32) {
+        self.dialogue.x = x;
+        self.dialogue.y = y;
+    }
+    pub fn consume_line(&mut self, bytes: &[u8]) -> String {
+        let tokens = tokenize(bytes);
+        let mut readable = String::new();
+        for token in tokens {
+            match token {
+                TextToken::Text(raw) => {
+                    let raw = transform_inline_bytes(c_bytes(&raw));
+                    let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
+                    readable.push_str(&decoded);
+                    self.push_text(&decoded);
+                }
+                TextToken::Control(control) => self.consume_control(&control),
+            }
+        }
+        readable
+    }
+    pub fn consume_localized_line(
+        &mut self,
+        tokens: &[crate::patch::LocalizedToken],
+    ) -> String {
+        let mut readable = String::new();
+        for token in tokens {
+            match token {
+                crate::patch::LocalizedToken::Text(text) => {
+                    readable.push_str(text);
+                    self.push_text(text);
+                }
+                crate::patch::LocalizedToken::Control(control) => {
+                    self.consume_control(control);
+                }
+            }
+        }
+        readable
+    }
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.dialogue.check_chunk_overflow();
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' {
+                self.dialogue.newline();
+                continue;
+            }
+            let style = self.dialogue.style.clone();
+            let advance = console_cell_advance(ch, &style.width);
+            if self.dialogue.x > self.dialogue.base_x
+                && self.dialogue.x.saturating_add(advance)
+                    > self.dialogue.base_x.saturating_add(self.dialogue.box_width)
+            {
+                self.dialogue.newline();
+            }
+            let size = style.size.max(1) as f32;
+            let horizontal_scale = self.console_horizontal_scale(ch, size, advance);
+            self.dialogue
+                .pending
+                .push(PendingGlyph {
+                    ch,
+                    x: self.dialogue.x,
+                    y: self.dialogue.y,
+                    size,
+                    horizontal_scale,
+                    vertical_scale: 1.0,
+                    advance,
+                    foreground: style.foreground,
+                    background: style.background,
+                    pseudo_bold: style.is_mingcho(),
+                    page_index: self.dialogue.layout_page,
+                });
+            self.dialogue.x = self.dialogue.x.saturating_add(advance);
+        }
+        if self.dialogue.layout_page != 0 {
+            self.dialogue.final_cursor = Some((self.dialogue.x, self.dialogue.y));
+        }
+    }
+    fn console_horizontal_scale(&self, ch: char, size: f32, advance: i32) -> f32 {
+        let measured = self.metric_advance_width(ch, size);
+        if measured > 0.0 {
+            (advance as f32 / measured).clamp(0.05, 16.0)
+        } else {
+            1.0
+        }
+    }
+    fn metric_advance_width(&self, ch: char, size: f32) -> f32 {
+        self.font_for(ch)
+            .map(|font| font.metrics(ch, size).advance_width)
+            .unwrap_or(0.0)
+    }
+    fn font_for(&self, ch: char) -> Option<&Font> {
+        self.fonts
+            .iter()
+            .find(|font| font.lookup_glyph_index(ch) != 0)
+            .or_else(|| self.fonts.first())
+    }
+    fn font_index(&self, ch: char) -> Option<usize> {
+        self.fonts
+            .iter()
+            .position(|font| font.lookup_glyph_index(ch) != 0)
+            .or_else(|| (!self.fonts.is_empty()).then_some(0))
+    }
+    fn dilate_for(&self, glyph: &PendingGlyph) -> bool {
+        self.font_bold || self.default_pseudo_bold || glyph.pseudo_bold
+    }
+    fn cached_raster(
+        &mut self,
+        font_index: usize,
+        glyph: &PendingGlyph,
+        raster_scale: f32,
+    ) -> std::sync::Arc<RasterGlyph> {
+        let dilate = self.dilate_for(glyph);
+        let key = GlyphRasterKey {
+            font: font_index,
+            ch: glyph.ch,
+            size: glyph.size.to_bits(),
+            horizontal_scale: glyph.horizontal_scale.to_bits(),
+            vertical_scale: glyph.vertical_scale.to_bits(),
+            raster_scale: raster_scale.to_bits(),
+            anti: self.font_anti,
+            dilate,
+        };
+        if let Some(raster) = self.glyph_cache.get(&key) {
+            return std::sync::Arc::clone(raster);
+        }
+        let font = &self.fonts[font_index];
+        let mut raster = if raster_scale == 1.0 {
+            raster_glyph(font, *glyph, self.font_anti)
+        } else {
+            raster_glyph_scaled(font, *glyph, self.font_anti, raster_scale)
+        };
+        if dilate {
+            dilate_mask(&mut raster.mask, raster.width, raster.height);
+        }
+        let raster = std::sync::Arc::new(raster);
+        if self.glyph_cache.len() >= GLYPH_CACHE_CAP {
+            self.glyph_cache.clear();
+        }
+        self.glyph_cache.insert(key, std::sync::Arc::clone(&raster));
+        raster
+    }
+    pub fn consume_control(&mut self, control: &ControlCode) {
+        match control.kind {
+            ControlCodeKind::Newline | ControlCodeKind::NewlineRelative => {
+                self.dialogue.newline()
+            }
+            ControlCodeKind::Wait => {
+                self.dialogue.clear_before_render = false;
+                self.dialogue.x = self.dialogue.base_x;
+                self.dialogue.y = self.dialogue.base_y;
+                self.dialogue.saved = None;
+            }
+            ControlCodeKind::PageClear => {
+                self.dialogue.clear_before_render = false;
+            }
+            ControlCodeKind::PagePause => {
+                self.dialogue.clear_before_render = true;
+            }
+            ControlCodeKind::Color => {
+                if let Some((foreground, background)) = control.colors() {
+                    self.set_colors(foreground, background as i32);
+                }
+            }
+            ControlCodeKind::Font => {
+                if let Some((size, width, line_height, flags, face)) = control.font() {
+                    self.set_font(
+                        size.map(|v| v as i32).unwrap_or(-1),
+                        width.map(|v| v as i32).unwrap_or(-1),
+                        line_height.map(|v| v as i32).unwrap_or(-1),
+                        flags.map(|v| v as i32).unwrap_or(-1),
+                        face,
+                    );
+                }
+            }
+            ControlCodeKind::Position => {
+                if let Some((x, y)) = control.position() {
+                    self.set_position(x, y);
+                }
+            }
+            ControlCodeKind::OffsetSave => {
+                if let Some((x, y)) = control.position() {
+                    self.dialogue.saved = Some(self.dialogue.snapshot());
+                    self.dialogue.x = self.dialogue.x.saturating_add(x);
+                    self.dialogue.y = self.dialogue.y.saturating_add(y);
+                }
+            }
+            ControlCodeKind::Restore => {
+                if let Some(snapshot) = self.dialogue.saved.take() {
+                    self.dialogue.restore(snapshot);
+                }
+            }
+            ControlCodeKind::Speed
+            | ControlCodeKind::Delay
+            | ControlCodeKind::Voice
+            | ControlCodeKind::ExecScript
+            | ControlCodeKind::Continue
+            | ControlCodeKind::Graphics => {}
+        }
+    }
+    pub fn render_pending(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+    ) -> TextRenderResult {
+        self.render_pending_scaled(width, height, pixels, 1)
+    }
+    pub fn render_pending_scaled(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+        presentation_scale: u32,
+    ) -> TextRenderResult {
+        if self.dialogue.awaiting_page_clear {
+            for glyph in &mut self.dialogue.pending {
+                glyph.page_index = glyph.page_index.saturating_sub(1);
+            }
+            self.dialogue.layout_page = self.dialogue.layout_page.saturating_sub(1);
+            self.dialogue.awaiting_page_clear = false;
+            return TextRenderResult {
+                changed: false,
+                action: TextRenderAction::PageOverflow,
+                presentation: None,
+                console_rect: None,
+            };
+        }
+        if self.dialogue.pending.first().is_some_and(|glyph| glyph.page_index > 0) {
+            for glyph in &mut self.dialogue.pending {
+                glyph.page_index = glyph.page_index.saturating_sub(1);
+            }
+            self.dialogue.layout_page = self.dialogue.layout_page.saturating_sub(1);
+            return TextRenderResult {
+                changed: false,
+                action: TextRenderAction::PageOverflow,
+                presentation: None,
+                console_rect: None,
+            };
+        }
+        let all = std::mem::take(&mut self.dialogue.pending);
+        let first_y = all
+            .first()
+            .filter(|glyph| glyph.page_index == 0)
+            .map(|glyph| glyph.y);
+        let line_end = first_y
+            .and_then(|first_y| {
+                all.iter().position(|glyph| glyph.page_index != 0 || glyph.y != first_y)
+            })
+            .unwrap_or(all.len());
+        let mut remaining = all;
+        let glyphs = remaining.drain(..line_end).collect::<Vec<_>>();
+        self.dialogue.pending = remaining;
+        let native_rect = native_console_rect(&glyphs);
+        let presentation = (presentation_scale > 1)
+            .then(|| {
+                self
+                    .render_presentation_glyphs(
+                        &glyphs,
+                        width,
+                        height,
+                        presentation_scale,
+                        None,
+                    )
+            })
+            .flatten();
+        let changed = self.render_glyphs(&glyphs, width, height, pixels);
+        let console_rect = raster_console_rect(
+                self.dialogue.last_ink_bounds,
+                presentation.as_ref(),
+                presentation_scale,
+            )
+            .or(native_rect);
+        let action = if self.dialogue.pending.is_empty() {
+            self.dialogue.layout_page = 0;
+            if let Some((x, y)) = self.dialogue.final_cursor.take() {
+                self.dialogue.x = x;
+                self.dialogue.y = y;
+            }
+            TextRenderAction::Complete
+        } else {
+            self.dialogue.awaiting_page_clear = self
+                .dialogue
+                .pending
+                .first()
+                .is_some_and(|glyph| glyph.page_index != 0);
+            TextRenderAction::Continue
+        };
+        TextRenderResult {
+            changed,
+            action,
+            presentation,
+            console_rect,
+        }
+    }
+    fn render_presentation_glyphs(
+        &mut self,
+        glyphs: &[PendingGlyph],
+        logical_width: u32,
+        logical_height: u32,
+        scale: u32,
+        clip_override: Option<(i32, i32, i32, i32)>,
+    ) -> Option<PresentationText> {
+        if self.fonts.is_empty() {
+            return None;
+        }
+        let scale_f = scale as f32;
+        let clip_logical = clip_override.or_else(|| glyph_cell_rect(glyphs));
+        let clip_physical = clip_logical.map(|(left, top, right, bottom)| {
+            (
+                (left as f32 * scale_f).floor() as i32,
+                (top as f32 * scale_f).floor() as i32,
+                (right as f32 * scale_f).ceil() as i32,
+                (bottom as f32 * scale_f).ceil() as i32,
+            )
+        });
+        let mut size_metrics: Vec<(u32, CellMetrics)> = Vec::new();
+        for glyph in glyphs {
+            let key = glyph.size.to_bits();
+            if !size_metrics.iter().any(|(known, _)| *known == key) {
+                let metrics = self.cell_metrics(
+                    glyph.size,
+                    glyphs.iter().filter(|item| item.size.to_bits() == key).map(|item| item.ch),
+                );
+                size_metrics.push((key, metrics));
+            }
+        }
+        let mut effect_layers = Vec::new();
+        let mut foreground_layers = Vec::new();
+        let mut bounds = None;
+        for glyph in glyphs {
+            let font_index = self.font_index(glyph.ch)?;
+            let cell = size_metrics
+                .iter()
+                .find(|(key, _)| *key == glyph.size.to_bits())
+                .map(|(_, metrics)| *metrics)?;
+            let mut scaled = *glyph;
+            scaled.vertical_scale = cell.vertical_scale;
+            let raster = self.cached_raster(font_index, &scaled, scale_f);
+            let gx = (glyph.x as f32 * scale_f).round() as i32 + raster.xmin;
+            let baseline =
+                ((glyph.y as f32 + cell.baseline) * scale_f).round() as i32;
+            let gy = baseline - raster.ymin - raster.height as i32;
+            for (dx, dy, color) in effect_offsets(
+                glyph.background,
+                (glyph.size * scale_f).round() as i32,
+            ) {
+                let x = gx.saturating_add(dx);
+                let y = gy.saturating_add(dy);
+                let rect = (
+                    x,
+                    y,
+                    x.saturating_add(raster.width as i32),
+                    y.saturating_add(raster.height as i32),
+                );
+                if let Some(rect) = intersect_bounds(rect, clip_physical) {
+                    bounds = union_bounds(bounds, rect);
+                }
+                effect_layers.push((x, y, std::sync::Arc::clone(&raster), color));
+            }
+            let rect =
+                (gx, gy, gx + raster.width as i32, gy + raster.height as i32);
+            bounds = union_bounds(bounds, rect);
+            foreground_layers.push((gx, gy, raster, glyph.foreground));
+        }
+        let (left, top, right, bottom) = bounds?;
+        let physical_width = logical_width.saturating_mul(scale) as i32;
+        let physical_height = logical_height.saturating_mul(scale) as i32;
+        let left = left.clamp(0, physical_width);
+        let top = top.clamp(0, physical_height);
+        let right = right.clamp(0, physical_width);
+        let bottom = bottom.clamp(0, physical_height);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        let width = (right - left) as u32;
+        let height = (bottom - top) as u32;
+        let local_clip = clip_physical.map(|(x0, y0, x1, y1)| {
+            (x0 - left, y0 - top, x1 - left, y1 - top)
+        });
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        for (x, y, raster, color) in effect_layers {
+            blend_mask(
+                &mut pixels,
+                width,
+                height,
+                x - left,
+                y - top,
+                raster.width,
+                raster.height,
+                &raster.mask,
+                color,
+                local_clip,
+            );
+        }
+        for (x, y, raster, color) in foreground_layers {
+            blend_mask(
+                &mut pixels,
+                width,
+                height,
+                x - left,
+                y - top,
+                raster.width,
+                raster.height,
+                &raster.mask,
+                color,
+                None,
+            );
+        }
+        Some(PresentationText {
+            physical_x: left,
+            physical_y: top,
+            width,
+            height,
+            pixels,
+        })
+    }
+    fn cell_metrics(
+        &self,
+        size: f32,
+        chars: impl Iterator<Item = char>,
+    ) -> CellMetrics {
+        let mut top_above = 0i32;
+        let mut bottom_below = 0i32;
+        for ch in ['国', 'H', 'g'].into_iter().chain(chars) {
+            if ch == '\n' || ch == '\r' {
+                continue;
+            }
+            let Some(font) = self.font_for(ch) else {
+                continue;
+            };
+            let metrics = font.metrics(ch, size);
+            let bounds = metrics.bounds;
+            if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                continue;
+            }
+            top_above = top_above.max((bounds.ymin + bounds.height).ceil() as i32);
+            bottom_below = bottom_below.max((-bounds.ymin).ceil() as i32);
+        }
+        let cell_height = size.round().max(1.0);
+        let ink = top_above.saturating_add(bottom_below).max(1) as f32;
+        let available = (cell_height - 2.0).max(1.0);
+        let vertical_scale = (available / ink).min(1.0);
+        let baseline = (cell_height - ink * vertical_scale) * 0.5
+            + top_above as f32 * vertical_scale;
+        CellMetrics {
+            baseline,
+            vertical_scale,
+        }
+    }
+    fn prepare_glyphs(&mut self, glyphs: &[PendingGlyph]) -> Vec<PreparedGlyph> {
+        let mut size_metrics: Vec<(u32, CellMetrics)> = Vec::new();
+        for glyph in glyphs {
+            let key = glyph.size.to_bits();
+            if !size_metrics.iter().any(|(known, _)| *known == key) {
+                let metrics = self.cell_metrics(
+                    glyph.size,
+                    glyphs.iter().filter(|item| item.size.to_bits() == key).map(|item| item.ch),
+                );
+                size_metrics.push((key, metrics));
+            }
+        }
+        let mut prepared = Vec::with_capacity(glyphs.len());
+        for glyph in glyphs {
+            let Some(font_index) = self.font_index(glyph.ch) else {
+                continue;
+            };
+            let cell = size_metrics
+                .iter()
+                .find(|(key, _)| *key == glyph.size.to_bits())
+                .map(|(_, metrics)| *metrics)
+                .unwrap_or(CellMetrics {
+                    baseline: glyph.size.ceil(),
+                    vertical_scale: 1.0,
+                });
+            let mut scaled = *glyph;
+            scaled.vertical_scale = cell.vertical_scale;
+            let raster = self.cached_raster(font_index, &scaled, 1.0);
+            let gx = glyph.x.saturating_add(raster.xmin);
+            let baseline = glyph.y.saturating_add(cell.baseline.round() as i32);
+            let gy = baseline
+                .saturating_sub(raster.ymin)
+                .saturating_sub(raster.height as i32);
+            prepared.push(PreparedGlyph {
+                glyph: scaled,
+                raster,
+                gx,
+                gy,
+            });
+        }
+        prepared
+    }
+    fn render_glyphs(
+        &mut self,
+        glyphs: &[PendingGlyph],
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+    ) -> bool {
+        if self.fonts.is_empty() {
+            self.record_render_bounds(None);
+            return false;
+        }
+        let mut changed = false;
+        if self.dialogue.clear_before_render {
+            if let Some(bounds) = self.dialogue.visible_bounds.take() {
+                changed |= clear_rect(pixels, width, height, bounds);
+            }
+            self.dialogue.clear_before_render = false;
+        }
+        let clip = glyph_cell_rect(glyphs);
+        let prepared = self.prepare_glyphs(glyphs);
+        let (painted, bounds) =
+            paint_prepared(&prepared, clip, width, height, pixels);
+        changed |= painted;
+        self.record_render_bounds(bounds);
+        changed
+    }
+    fn record_render_bounds(&mut self, bounds: Option<(i32, i32, i32, i32)>) {
+        self.dialogue.last_ink_bounds = bounds;
+        if let Some(bounds) = bounds {
+            self.dialogue.visible_bounds = Some(
+                union_bounds(self.dialogue.visible_bounds, bounds).unwrap_or(bounds),
+            );
+        }
+    }
+    fn fontout_state_mut(&mut self, context_id: u32) -> &mut FontoutState {
+        let stack = self.fontout.entry(context_id).or_default();
+        if stack.is_empty() {
+            stack.push(FontoutState::default());
+        }
+        stack.last_mut().expect("fontout node present")
+    }
+    fn fontout_current(&mut self, context_id: u32) -> FontoutState {
+        self.fontout_state_mut(context_id).clone()
+    }
+    pub fn fontout_push(&mut self, context_id: u32) {
+        let stack = self.fontout.entry(context_id).or_default();
+        stack.push(FontoutState::default());
+    }
+    pub fn fontout_pop(&mut self, context_id: u32) {
+        if let Some(stack) = self.fontout.get_mut(&context_id) {
+            stack.pop();
+        }
+    }
+    pub fn font_locate(&mut self, context_id: u32, page: u32, x: i32, y: i32) {
+        let node = self.fontout_state_mut(context_id);
+        node.page = page;
+        node.x = x;
+        node.y = y;
+    }
+    pub fn fontout_set_style(
+        &mut self,
+        context_id: u32,
+        face: &[u8],
+        size: i32,
+        width: i32,
+        line_height: i32,
+        flags: i32,
+    ) {
+        let legacy = self.legacy_font_defaults;
+        self.fontout_state_mut(context_id)
+            .style
+            .set_fontout_style(size, width, line_height, flags, face, legacy);
+    }
+    pub fn fontout_set_colors(
+        &mut self,
+        context_id: u32,
+        foreground: u32,
+        background: i32,
+    ) {
+        let style = &mut self.fontout_state_mut(context_id).style;
+        style.foreground = foreground;
+        style.background = background;
+    }
+    pub fn fontout_page(&mut self, context_id: u32) -> u32 {
+        self.fontout_state_mut(context_id).page
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_fontout(
+        &mut self,
+        context_id: u32,
+        text: &[u8],
+        layout: FontoutBox,
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+    ) -> bool {
+        self.render_fontout_scaled(context_id, text, layout, width, height, pixels, 1).0
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_fontout_scaled(
+        &mut self,
+        context_id: u32,
+        text: &[u8],
+        layout: FontoutBox,
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+        presentation_scale: u32,
+    ) -> (bool, Option<PresentationText>) {
+        let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(c_bytes(text));
+        self.render_fontout_unicode_scaled(
+            context_id,
+            &decoded,
+            layout,
+            width,
+            height,
+            pixels,
+            presentation_scale,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_fontout_unicode_scaled(
+        &mut self,
+        context_id: u32,
+        text: &str,
+        layout: FontoutBox,
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+        presentation_scale: u32,
+    ) -> (bool, Option<PresentationText>) {
+        if text.is_empty() {
+            return (false, None);
+        }
+        let state = self.fontout_current(context_id);
+        let font_height = fontout_font_height(state.style.size);
+        let size = font_height as f32;
+        let half = state.style.width.max(0);
+        let proportional = half == 0;
+        let boxed = layout_boxed_text(
+            text,
+            font_height,
+            layout.width.unwrap_or(0),
+            |ch| {
+                if proportional {
+                    self.metric_advance_width(ch, size).ceil() as i32
+                } else if (ch as u32) < 128 {
+                    half
+                } else {
+                    half.saturating_mul(2)
+                }
+            },
+        );
+        let raster_width = boxed.width;
+        if self.fonts.is_empty() {
+            self.fontout_state_mut(context_id).x = state.x.saturating_add(raster_width);
+            return (false, None);
+        }
+        let box_width = layout.width.unwrap_or(0).max(0);
+        let offset_x = if box_width > 0 {
+            match layout.alignment.unwrap_or(0) {
+                0 => (box_width - raster_width) / 2,
+                -2 => box_width - raster_width,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let box_height = layout.height.unwrap_or(0).max(0);
+        let offset_y = if box_height > 0 {
+            (box_height - boxed.height) / 2
+        } else {
+            0
+        };
+        let origin_x = state.x.saturating_add(offset_x);
+        let origin_y = state.y.saturating_add(offset_y);
+        let mut glyphs = Vec::with_capacity(boxed.placements.len());
+        for placement in &boxed.placements {
+            let measured = self.metric_advance_width(placement.ch, size);
+            let horizontal_scale = if measured > 0.0 {
+                (placement.advance as f32 / measured).clamp(0.05, 16.0)
+            } else {
+                1.0
+            };
+            glyphs.push(PendingGlyph {
+                ch: placement.ch,
+                x: origin_x.saturating_add(placement.x),
+                y: origin_y.saturating_add(placement.y),
+                size,
+                horizontal_scale,
+                vertical_scale: 1.0,
+                advance: placement.advance,
+                foreground: state.style.foreground,
+                background: state.style.background,
+                pseudo_bold: state.style.is_mingcho(),
+                page_index: 0,
+            });
+        }
+        let clip = (
+            origin_x,
+            origin_y,
+            origin_x.saturating_add(raster_width),
+            origin_y.saturating_add(boxed.height),
+        );
+        let prepared = self.prepare_glyphs(&glyphs);
+        let (changed, _) = paint_prepared(&prepared, Some(clip), width, height, pixels);
+        self.fontout_state_mut(context_id).x = state.x.saturating_add(raster_width);
+        let presentation = (presentation_scale > 1)
+            .then(|| {
+                self.render_presentation_glyphs(
+                    &glyphs,
+                    width,
+                    height,
+                    presentation_scale,
+                    Some(clip),
+                )
+            })
+            .flatten();
+        (changed, presentation)
+    }
+}
+#[derive(Clone, Copy)]
+struct CellMetrics {
+    baseline: f32,
+    vertical_scale: f32,
+}
+struct PreparedGlyph {
+    glyph: PendingGlyph,
+    raster: std::sync::Arc<RasterGlyph>,
+    gx: i32,
+    gy: i32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoxedPlacement {
+    ch: char,
+    x: i32,
+    y: i32,
+    advance: i32,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoxedLayout {
+    placements: Vec<BoxedPlacement>,
+    width: i32,
+    height: i32,
+}
+fn layout_boxed_text(
+    text: &str,
+    font_height: i32,
+    box_width: i32,
+    mut advance_for: impl FnMut(char) -> i32,
+) -> BoxedLayout {
+    let height = font_height.max(1);
+    let box_width = box_width.max(0);
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let mut max_width = 0i32;
+    let mut placements = Vec::new();
+    for ch in text.chars() {
+        let advance = advance_for(ch).max(0);
+        if ch == '\n'
+            || (box_width > 0 && x != 0 && x.saturating_add(advance) > box_width)
+        {
+            max_width = max_width.max(x);
+            x = 0;
+            y = y.saturating_add(height);
+            if ch == '\n' {
+                continue;
+            }
+        }
+        placements.push(BoxedPlacement {
+            ch,
+            x,
+            y,
+            advance,
+        });
+        x = x.saturating_add(advance);
+    }
+    max_width = max_width.max(x);
+    BoxedLayout {
+        placements,
+        width: max_width.max(1),
+        height: y.saturating_add(height).max(1),
+    }
+}
+fn paint_prepared(
+    prepared: &[PreparedGlyph],
+    clip: Option<(i32, i32, i32, i32)>,
+    width: u32,
+    height: u32,
+    pixels: &mut [u8],
+) -> (bool, Option<(i32, i32, i32, i32)>) {
+    let mut changed = false;
+    let mut bounds = None;
+    for layer in prepared {
+        for (dx, dy, color) in
+            effect_offsets(layer.glyph.background, layer.glyph.size as i32)
+        {
+            let x = layer.gx.saturating_add(dx);
+            let y = layer.gy.saturating_add(dy);
+            changed |= blend_mask(
+                pixels,
+                width,
+                height,
+                x,
+                y,
+                layer.raster.width,
+                layer.raster.height,
+                &layer.raster.mask,
+                color,
+                clip,
+            );
+            let rect = (
+                x,
+                y,
+                x.saturating_add(layer.raster.width as i32),
+                y.saturating_add(layer.raster.height as i32),
+            );
+            if let Some(rect) = intersect_bounds(rect, clip) {
+                bounds = union_bounds(bounds, rect);
+            }
+        }
+    }
+    for layer in prepared {
+        changed |= blend_mask(
+            pixels,
+            width,
+            height,
+            layer.gx,
+            layer.gy,
+            layer.raster.width,
+            layer.raster.height,
+            &layer.raster.mask,
+            layer.glyph.foreground,
+            None,
+        );
+        bounds = union_bounds(
+            bounds,
+            (
+                layer.gx,
+                layer.gy,
+                layer.gx.saturating_add(layer.raster.width as i32),
+                layer.gy.saturating_add(layer.raster.height as i32),
+            ),
+        );
+    }
+    (changed, bounds)
+}
+fn glyph_cell_rect(glyphs: &[PendingGlyph]) -> Option<(i32, i32, i32, i32)> {
+    let first = glyphs.first()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x;
+    let mut bottom = first.y;
+    for glyph in glyphs {
+        left = left.min(glyph.x);
+        top = top.min(glyph.y);
+        right = right.max(glyph.x.saturating_add(glyph.advance));
+        bottom = bottom.max(glyph.y.saturating_add(glyph.size.ceil() as i32));
+    }
+    if right <= left {
+        right = left.saturating_add(1);
+    }
+    if bottom <= top {
+        bottom = top.saturating_add(1);
+    }
+    Some((left, top, right, bottom))
+}
+fn intersect_bounds(
+    rect: (i32, i32, i32, i32),
+    clip: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let clipped = match clip {
+        Some(clip) => (
+            rect.0.max(clip.0),
+            rect.1.max(clip.1),
+            rect.2.min(clip.2),
+            rect.3.min(clip.3),
+        ),
+        None => rect,
+    };
+    (clipped.2 > clipped.0 && clipped.3 > clipped.1).then_some(clipped)
+}
+fn raster_glyph(font: &Font, glyph: PendingGlyph, anti: bool) -> RasterGlyph {
+    if !anti {
+        let (metrics, mut mask) = font.rasterize(glyph.ch, glyph.size);
+        threshold_mask(&mut mask);
+        let (height, mask, ymin) = vertical_resample(
+            metrics.width,
+            metrics.height,
+            mask,
+            metrics.ymin,
+            glyph.vertical_scale,
+        );
+        let (width, mask) =
+            horizontal_resample(metrics.width, height, &mask, glyph.horizontal_scale);
+        return RasterGlyph {
+            width,
+            height,
+            xmin: (metrics.xmin as f32 * glyph.horizontal_scale).floor() as i32,
+            ymin,
+            mask,
+        };
+    }
+    let scale = 4usize;
+    let (metrics, high) = font.rasterize(glyph.ch, glyph.size * scale as f32);
+    if metrics.width == 0 || metrics.height == 0 {
+        return RasterGlyph {
+            width: 0,
+            height: 0,
+            xmin: 0,
+            ymin: 0,
+            mask: Vec::new(),
+        };
+    }
+    let down_width = metrics.width.div_ceil(scale);
+    let down_height = metrics.height.div_ceil(scale);
+    let mut down = vec![0u8; down_width * down_height];
+    for y in 0..down_height {
+        for x in 0..down_width {
+            let mut sum = 0u32;
+            let mut weights = 0u32;
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    let hx = x * scale + sx;
+                    let hy = y * scale + sy;
+                    if hx >= metrics.width || hy >= metrics.height {
+                        continue;
+                    }
+                    let weight = if (1..=2).contains(&sx) && (1..=2).contains(&sy) {
+                        2
+                    } else {
+                        1
+                    };
+                    sum += u32::from(high[hy * metrics.width + hx]) * weight;
+                    weights += weight;
+                }
+            }
+            down[y * down_width + x] = (sum / weights.max(1)).min(255) as u8;
+        }
+    }
+    let raw_ymin = (metrics.ymin as f32 / scale as f32).floor() as i32;
+    let (height, down, ymin) = vertical_resample(
+        down_width,
+        down_height,
+        down,
+        raw_ymin,
+        glyph.vertical_scale,
+    );
+    let (width, mask) =
+        horizontal_resample(down_width, height, &down, glyph.horizontal_scale);
+    RasterGlyph {
+        width,
+        height,
+        xmin: ((metrics.xmin as f32 / scale as f32) * glyph.horizontal_scale).floor()
+            as i32,
+        ymin,
+        mask,
+    }
+}
+fn raster_glyph_scaled(
+    font: &Font,
+    glyph: PendingGlyph,
+    anti: bool,
+    scale: f32,
+) -> RasterGlyph {
+    let (metrics, mut mask) = font.rasterize(glyph.ch, glyph.size * scale);
+    if !anti {
+        threshold_mask(&mut mask);
+    }
+    let (height, mask, ymin) = vertical_resample(
+        metrics.width,
+        metrics.height,
+        mask,
+        metrics.ymin,
+        glyph.vertical_scale,
+    );
+    let (width, mask) =
+        horizontal_resample(metrics.width, height, &mask, glyph.horizontal_scale);
+    RasterGlyph {
+        width,
+        height,
+        xmin: (metrics.xmin as f32 * glyph.horizontal_scale).floor() as i32,
+        ymin,
+        mask,
+    }
+}
+fn vertical_resample(
+    width: usize,
+    height: usize,
+    mask: Vec<u8>,
+    ymin: i32,
+    scale: f32,
+) -> (usize, Vec<u8>, i32) {
+    if width == 0 || height == 0 || scale >= 0.999 {
+        return (height, mask, ymin);
+    }
+    let scale = scale.max(0.01);
+    let out_height = ((height as f32 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; width * out_height];
+    for y in 0..out_height {
+        let source = (((y as f32 + 0.5) / scale) as isize)
+            .clamp(0, height as isize - 1) as usize;
+        out[y * width..(y + 1) * width]
+            .copy_from_slice(&mask[source * width..(source + 1) * width]);
+    }
+    let top = ((ymin + height as i32) as f32 * scale).round() as i32;
+    (out_height, out, top - out_height as i32)
+}
+fn horizontal_resample(
+    width: usize,
+    height: usize,
+    mask: &[u8],
+    scale: f32,
+) -> (usize, Vec<u8>) {
+    if width == 0 || height == 0 || (scale - 1.0).abs() < 0.001 {
+        return (width, mask.to_vec());
+    }
+    let out_width = ((width as f32 * scale).ceil() as usize).max(1);
+    let mut out = vec![0u8; out_width * height];
+    for y in 0..height {
+        for x in 0..out_width {
+            let source_x = ((x as f32 / scale).floor() as usize).min(width - 1);
+            out[y * out_width + x] = mask[y * width + source_x];
+        }
+    }
+    (out_width, out)
+}
+fn threshold_mask(mask: &mut [u8]) {
+    for sample in mask {
+        *sample = if *sample >= 128 { 255 } else { 0 };
+    }
+}
+fn dilate_mask(mask: &mut [u8], width: usize, height: usize) {
+    if width < 2 || height < 2 {
+        return;
+    }
+    let source = mask.to_vec();
+    for y in 0..height - 1 {
+        for x in 0..width - 1 {
+            mask[y * width + x] = source[y * width + x]
+                .max(source[y * width + x + 1])
+                .max(source[(y + 1) * width + x])
+                .max(source[(y + 1) * width + x + 1]);
+        }
+    }
+}
+fn effect_offsets(background: i32, size: i32) -> Vec<(i32, i32, u32)> {
+    let raw = background as u32;
+    if raw == u32::MAX {
+        return Vec::new();
+    }
+    let mode = (raw >> 24) & 0x7F;
+    let color = raw & 0x00FF_FFFF;
+    let height = size.max(1);
+    let x = (height / 9).max(1);
+    let r = (height / 18).max(1);
+    let mut out = Vec::new();
+    let outline = |out: &mut Vec<(i32, i32, u32)>, color: u32| {
+        for (dx, dy) in [
+            (r, r),
+            (-r, r),
+            (r, -r),
+            (-r, -r),
+            (r, 0),
+            (-r, 0),
+            (0, -r),
+            (0, r),
+        ] {
+            out.push((dx, dy, color));
+        }
+    };
+    let dropped = |out: &mut Vec<(i32, i32, u32)>, color: u32| {
+        out.push((2 * r, 2 * r, color));
+        out.push((2 * r, r, color));
+    };
+    match mode {
+        0 => out.push((x, r, color)),
+        1 => outline(&mut out, color),
+        2 => {
+            outline(&mut out, color);
+            dropped(&mut out, color);
+        }
+        3 => {
+            dropped(&mut out, color | 0x808080);
+            outline(&mut out, color);
+        }
+        _ => {}
+    }
+    out
+}
+fn native_console_rect(glyphs: &[PendingGlyph]) -> Option<[i32; 4]> {
+    let first = glyphs.first()?;
+    let measured_width = glyphs
+        .iter()
+        .fold(0i32, |width, glyph| width.saturating_add(glyph.advance));
+    let font_height = first.size.ceil().max(1.0) as i32;
+    let (extra_width, extra_height) = native_effect_extent(
+        first.background,
+        font_height,
+    );
+    Some([
+        first.x,
+        first.y,
+        measured_width.saturating_add(extra_width),
+        font_height.saturating_add(extra_height),
+    ])
+}
+fn raster_console_rect(
+    ink_bounds: Option<(i32, i32, i32, i32)>,
+    presentation: Option<&PresentationText>,
+    presentation_scale: u32,
+) -> Option<[i32; 4]> {
+    let mut bounds = ink_bounds;
+    if let Some(presentation) = presentation {
+        let scale = presentation_scale.max(1) as i32;
+        let physical_right = presentation
+            .physical_x
+            .saturating_add(presentation.width.min(i32::MAX as u32) as i32);
+        let physical_bottom = presentation
+            .physical_y
+            .saturating_add(presentation.height.min(i32::MAX as u32) as i32);
+        let presentation_bounds = (
+            presentation.physical_x.div_euclid(scale),
+            presentation.physical_y.div_euclid(scale),
+            div_ceil_nonnegative(physical_right, scale),
+            div_ceil_nonnegative(physical_bottom, scale),
+        );
+        bounds = union_bounds(bounds, presentation_bounds);
+    }
+    bounds
+        .and_then(|(left, top, right, bottom)| {
+            (right > left && bottom > top)
+                .then_some([
+                    left,
+                    top,
+                    right.saturating_sub(left),
+                    bottom.saturating_sub(top),
+                ])
+        })
+}
+fn div_ceil_nonnegative(value: i32, divisor: i32) -> i32 {
+    value.saturating_add(divisor.saturating_sub(1)).div_euclid(divisor)
+}
+fn native_effect_extent(background: i32, size: i32) -> (i32, i32) {
+    let raw = background as u32;
+    if raw == u32::MAX {
+        return (0, 0);
+    }
+    let mode = (raw >> 24) & 0x7F;
+    let height = size.max(1);
+    let wide = (height / 9).max(1);
+    let narrow = (height / 18).max(1);
+    match mode {
+        0 => (wide.saturating_add(1), narrow),
+        1 => (narrow.saturating_add(1), narrow),
+        2 | 3 => (
+            narrow.saturating_mul(2).saturating_add(1),
+            narrow.saturating_mul(2),
+        ),
+        _ => (0, 0),
+    }
+}
+fn trunc_i32(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+fn fontout_font_height(size: i32) -> i32 {
+    if size <= 0 { 20 } else { size }
+}
+fn console_cell_advance(ch: char, width: &i32) -> i32 {
+    let cells = if (ch as u32) < 0x80 || ('\u{FF61}'..='\u{FF9F}').contains(&ch) {
+        1
+    } else {
+        2
+    };
+    (*width).max(0).saturating_mul(cells)
+}
+fn transform_inline_bytes(bytes: &[u8]) -> Vec<u8> {
+    const OPEN_QUOTE: &[u8] = &[0x81, 0x75];
+    const CLOSE_QUOTE: &[u8] = &[0x81, 0x76];
+    const OPEN_PAREN: &[u8] = &[0x81, 0x69];
+    const CLOSE_PAREN: &[u8] = &[0x81, 0x6A];
+    const OPEN_DOUBLE: &[u8] = &[0x81, 0x77];
+    const CLOSE_DOUBLE: &[u8] = &[0x81, 0x78];
+    let mut bytes = bytes.to_vec();
+    for pattern in [
+        [OPEN_QUOTE, OPEN_PAREN].concat(),
+        [OPEN_QUOTE, OPEN_DOUBLE].concat(),
+    ] {
+        while let Some(index) = find_bytes(&bytes, &pattern) {
+            bytes.drain(index..index + 2);
+        }
+    }
+    for pattern in [
+        [CLOSE_PAREN, CLOSE_QUOTE].concat(),
+        [CLOSE_DOUBLE, CLOSE_QUOTE].concat(),
+    ] {
+        while let Some(index) = find_bytes(&bytes, &pattern) {
+            bytes.drain(index + 2..index + 4);
+        }
+    }
+    for pattern in [
+        [OPEN_QUOTE, OPEN_QUOTE].concat(),
+        [CLOSE_QUOTE, CLOSE_QUOTE].concat(),
+    ] {
+        while let Some(index) = find_bytes(&bytes, &pattern) {
+            bytes.drain(index..index + 4);
+        }
+    }
+    for byte in &mut bytes {
+        if *byte == b'|' {
+            *byte = b' ';
+        }
+    }
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == 0x81 && bytes[index + 1] == 0xF1 {
+            bytes[index + 1] = 0x40;
+        }
+        index += if is_sjis_lead(bytes[index]) { 2 } else { 1 };
+    }
+    bytes
+}
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+fn is_sjis_lead(byte: u8) -> bool {
+    matches!(byte, 0x81..= 0x9F | 0xE0..= 0xFC)
+}
+fn resolve_font_path(requested: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = requested {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    SYSTEM_FONT_CANDIDATES.iter().copied().map(PathBuf::from).find(|path| path.is_file())
+}
+fn merge_font_paths(
+    user: &[PathBuf],
+    game: Option<PathBuf>,
+    system: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for path in user.iter().cloned().chain(game).chain(system) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+const SYSTEM_FONT_CANDIDATES: &[&str] = &[
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+    r"C:\Windows\Fonts\meiryo.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+];
+fn c_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.split(|byte| *byte == 0).next().unwrap_or(bytes)
+}
+pub fn unicode_override_text(bytes: &[u8]) -> Option<&str> {
+    let bytes = c_bytes(bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.is_ascii()).then_some(text)
+}
+fn union_bounds(
+    a: Option<(i32, i32, i32, i32)>,
+    b: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    Some(
+        match a {
+            Some(a) => (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+            None => b,
+        },
+    )
+}
+fn clear_rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    bounds: (i32, i32, i32, i32),
+) -> bool {
+    let x0 = bounds.0.max(0).min(width as i32);
+    let y0 = bounds.1.max(0).min(height as i32);
+    let x1 = bounds.2.max(0).min(width as i32);
+    let y1 = bounds.3.max(0).min(height as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return false;
+    }
+    for y in y0..y1 {
+        let start = ((y as u32 * width + x0 as u32) * 4) as usize;
+        let end = ((y as u32 * width + x1 as u32) * 4) as usize;
+        pixels[start..end].fill(0);
+    }
+    true
+}
+#[allow(clippy::too_many_arguments)]
+fn blend_mask(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    glyph_width: usize,
+    glyph_height: usize,
+    mask: &[u8],
+    color: u32,
+    clip: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    if glyph_width == 0 || glyph_height == 0 {
+        return false;
+    }
+    let mut col_start = 0i32;
+    let mut col_end = glyph_width as i32;
+    let mut row_start = 0i32;
+    let mut row_end = glyph_height as i32;
+    if let Some((clip_left, clip_top, clip_right, clip_bottom)) = clip {
+        col_start = col_start.max(clip_left.saturating_sub(x));
+        col_end = col_end.min(clip_right.saturating_sub(x));
+        row_start = row_start.max(clip_top.saturating_sub(y));
+        row_end = row_end.min(clip_bottom.saturating_sub(y));
+    }
+    if col_start >= col_end || row_start >= row_end {
+        return false;
+    }
+    let rgb = [
+        (color & 0xFF) as u8,
+        ((color >> 8) & 0xFF) as u8,
+        ((color >> 16) & 0xFF) as u8,
+    ];
+    let mut changed = false;
+    for row in row_start as usize..row_end as usize {
+        let py = y + row as i32;
+        if !(0..height as i32).contains(&py) {
+            continue;
+        }
+        for col in col_start as usize..col_end as usize {
+            let px = x + col as i32;
+            if !(0..width as i32).contains(&px) {
+                continue;
+            }
+            let coverage = mask[row * glyph_width + col];
+            if coverage == 0 {
+                continue;
+            }
+            let dst = ((py as u32 * width + px as u32) * 4) as usize;
+            let old_alpha = pixels[dst + 3] as u16;
+            let src_alpha = coverage as u16;
+            let out_alpha = src_alpha + old_alpha * (255 - src_alpha) / 255;
+            for channel in 0..3 {
+                let old = pixels[dst + channel] as u16;
+                pixels[dst + channel] = ((u16::from(rgb[channel]) * src_alpha
+                    + old * (255 - src_alpha)) / 255) as u8;
+            }
+            pixels[dst + 3] = out_alpha.min(255) as u8;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_emulator_specs() {
+        let mut renderer = TextRenderer::disabled();
+        let style = &renderer.dialogue.style;
+        assert_eq!((style.size, style.width, style.line_height), (24, 12, 38));
+        assert_eq!(style.background, 0);
+        assert_eq!(style.foreground, 0xFF_FFFF);
+        assert!(style.face.is_empty());
+        assert_eq!(renderer.font_size(), 24);
+        assert_eq!(renderer.line_height(), 38);
+        let node = renderer.fontout_current(9);
+        assert_eq!((node.style.size, node.style.width, node.style.line_height), (20, 10, 25));
+        assert_eq!(node.style.background, -1);
+        assert_eq!(node.style.foreground, 0xFF_FFFF);
+        assert_eq!(node.style.flags, 0);
+        assert_eq!(node.style.face, FontStyle::default().face);
+        assert_eq!((node.page, node.x, node.y), (0, 0, 0));
+    }
+
+    #[test]
+    fn shadow_offsets_match_reference_table() {
+        let color = 0x123456u32;
+        let raw = |mode: u32| ((mode << 24) | color) as i32;
+        assert!(effect_offsets(-1, 20).is_empty());
+        assert!(effect_offsets(u32::MAX as i32, 24).is_empty());
+        assert_eq!(effect_offsets(raw(0), 20), vec![(2, 1, color)]);
+        let outline = vec![
+            (1, 1, color),
+            (-1, 1, color),
+            (1, -1, color),
+            (-1, -1, color),
+            (1, 0, color),
+            (-1, 0, color),
+            (0, -1, color),
+            (0, 1, color),
+        ];
+        assert_eq!(effect_offsets(raw(1), 20), outline);
+        let mut mode2 = outline.clone();
+        mode2.extend([(2, 2, color), (2, 1, color)]);
+        assert_eq!(effect_offsets(raw(2), 20), mode2);
+        let light = color | 0x808080;
+        let mut mode3 = vec![(2, 2, light), (2, 1, light)];
+        mode3.extend(outline.clone());
+        assert_eq!(effect_offsets(raw(3), 20), mode3);
+        for mode in [4u32, 5, 6, 7, 8, 127] {
+            assert!(effect_offsets(raw(mode), 20).is_empty(), "mode {mode}");
+        }
+        assert_eq!(effect_offsets(raw(128), 20), vec![(2, 1, color)]);
+        assert_eq!(effect_offsets(0, 24), vec![(2, 1, 0)]);
+        assert_eq!(effect_offsets(0, 30), vec![(3, 1, 0)]);
+        assert_eq!(effect_offsets(0, 36), vec![(4, 2, 0)]);
+    }
+
+    #[test]
+    fn console_cell_wrap_and_line_head_rules() {
+        let mut renderer = TextRenderer::disabled();
+        renderer.configure(1, 20, 30, 40, 200);
+        renderer.consume_line(b"ABCD");
+        let placed = renderer
+            .dialogue
+            .pending
+            .iter()
+            .map(|glyph| (glyph.ch, glyph.x, glyph.y, glyph.advance))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            placed,
+            vec![
+                ('A', 20, 30, 12),
+                ('B', 32, 30, 12),
+                ('C', 44, 30, 12),
+                ('D', 20, 68, 12),
+            ]
+        );
+        assert_eq!(renderer.cursor(), (32, 68));
+
+        let mut wide = TextRenderer::disabled();
+        wide.configure(1, 0, 0, 12, 200);
+        wide.consume_line(&[0x82, 0xA0, 0x82, 0xA2]);
+        let placed = wide
+            .dialogue
+            .pending
+            .iter()
+            .map(|glyph| (glyph.ch, glyph.x, glyph.y, glyph.advance))
+            .collect::<Vec<_>>();
+        assert_eq!(placed, vec![('あ', 0, 0, 24), ('い', 0, 38, 24)]);
+
+        let mut prohibited = TextRenderer::disabled();
+        prohibited.configure(1, 0, 0, 30, 200);
+        prohibited.consume_line(&[b'A', 0x81, 0x42]);
+        assert_eq!(
+            prohibited
+                .dialogue
+                .pending
+                .iter()
+                .map(|glyph| (glyph.ch, glyph.x, glyph.y))
+                .collect::<Vec<_>>(),
+            vec![('A', 0, 0), ('。', 0, 38)]
+        );
+
+        let mut fitting = TextRenderer::disabled();
+        fitting.configure(1, 0, 0, 48, 200);
+        fitting.consume_line(&[0x82, 0xA0, 0x82, 0xA2]);
+        assert_eq!(
+            fitting
+                .dialogue
+                .pending
+                .iter()
+                .map(|glyph| (glyph.ch, glyph.x, glyph.y))
+                .collect::<Vec<_>>(),
+            vec![('あ', 0, 0), ('い', 24, 0)]
+        );
+    }
+
+    #[test]
+    fn console_page_overflow_matches_emulator() {
+        let mut renderer = TextRenderer::disabled();
+        renderer.configure(1, 20, 30, 40, 50);
+        renderer.consume_line(b"ABCD");
+        assert_eq!(
+            renderer
+                .dialogue
+                .pending
+                .iter()
+                .map(|glyph| (glyph.ch, glyph.x, glyph.y, glyph.page_index))
+                .collect::<Vec<_>>(),
+            vec![
+                ('A', 20, 30, 0),
+                ('B', 32, 30, 0),
+                ('C', 44, 30, 0),
+                ('D', 20, 30, 1),
+            ]
+        );
+        let mut pixels = vec![0u8; 100 * 100 * 4];
+        let first = renderer.render_pending_scaled(100, 100, &mut pixels, 1);
+        assert_eq!(first.action, TextRenderAction::Continue);
+        let second = renderer.render_pending_scaled(100, 100, &mut pixels, 1);
+        assert_eq!(second.action, TextRenderAction::PageOverflow);
+        let third = renderer.render_pending_scaled(100, 100, &mut pixels, 1);
+        assert_eq!(third.action, TextRenderAction::Complete);
+
+        let mut initial = TextRenderer::disabled();
+        initial.configure(1, 20, 30, 120, 50);
+        initial.set_position(20, 100);
+        initial.consume_line(b"A");
+        assert_eq!(
+            initial
+                .dialogue
+                .pending
+                .iter()
+                .map(|glyph| (glyph.ch, glyph.x, glyph.y, glyph.page_index))
+                .collect::<Vec<_>>(),
+            vec![('A', 20, 30, 1)]
+        );
+        let overflow = initial.render_pending_scaled(200, 200, &mut vec![0; 200 * 200 * 4], 1);
+        assert_eq!(overflow.action, TextRenderAction::PageOverflow);
+        let rendered = initial.render_pending_scaled(200, 200, &mut vec![0; 200 * 200 * 4], 1);
+        assert_eq!(rendered.action, TextRenderAction::Complete);
+    }
+
+    #[test]
+    fn legacy_font_defaults_switch() {
+        let mut renderer = TextRenderer::disabled();
+        assert!(renderer.legacy_font_defaults);
+        renderer.set_font(-1, -1, -1, 0, b"MS Gothic");
+        let style = &renderer.dialogue.style;
+        assert_eq!((style.size, style.width, style.line_height, style.flags), (20, 10, 25, 0));
+        assert_eq!(style.face, b"MS Gothic".to_vec());
+        renderer.set_font(30, -1, -1, -1, b"");
+        let style = &renderer.dialogue.style;
+        assert_eq!((style.size, style.width, style.line_height, style.flags), (30, 15, 37, 0));
+
+        renderer.set_legacy_font_defaults(false);
+        renderer.set_font(30, 11, 40, 1, b"X");
+        renderer.set_font(-1, -1, -1, -1, b"");
+        let style = &renderer.dialogue.style;
+        assert_eq!((style.size, style.width, style.line_height, style.flags), (30, 15, 40, 1));
+
+        let mut fontout = TextRenderer::disabled();
+        fontout.fontout_set_style(1, b"MS Gothic", 30, -1, -1, 0);
+        let style = &fontout.fontout_current(1).style;
+        assert_eq!(
+            (style.size, style.width, style.line_height, style.flags),
+            (30, 15, 37, 0)
+        );
+        assert_eq!(style.face, b"MS Gothic".to_vec());
+        fontout.set_legacy_font_defaults(false);
+        fontout.fontout_set_style(1, b"MS Mincho", 20, 17, 41, 2);
+        fontout.fontout_set_style(1, b"MS Gothic", 20, -1, -1, 0);
+        let style = &fontout.fontout_current(1).style;
+        assert_eq!(
+            (style.size, style.width, style.line_height, style.flags),
+            (20, 17, 41, 0)
+        );
+        assert_eq!(style.face, b"MS Gothic".to_vec());
+    }
+
+    #[test]
+    fn fontout_push_pop_chain_and_lazy_fresh() {
+        let mut renderer = TextRenderer::disabled();
+        let ctx = 7;
+        renderer.fontout_set_colors(ctx, 0x123456, 0);
+        renderer.fontout_set_style(ctx, b"A", 32, 17, 41, 2);
+        renderer.font_locate(ctx, 5, 11, 12);
+        renderer.fontout_push(ctx);
+        let fresh = renderer.fontout_current(ctx);
+        assert_eq!(
+            (fresh.style.size, fresh.style.width, fresh.style.line_height),
+            (20, 10, 25)
+        );
+        assert_eq!(fresh.style.foreground, 0xFF_FFFF);
+        assert_eq!((fresh.page, fresh.x, fresh.y), (0, 0, 0));
+        renderer.fontout_set_colors(ctx, 0x654321, -1);
+        renderer.fontout_push(ctx);
+        renderer.fontout_pop(ctx);
+        assert_eq!(renderer.fontout_current(ctx).style.foreground, 0x654321);
+        renderer.fontout_pop(ctx);
+        let restored = renderer.fontout_current(ctx);
+        assert_eq!(restored.style.foreground, 0x123456);
+        assert_eq!(restored.style.size, 32);
+        assert_eq!((restored.page, restored.x, restored.y), (5, 11, 12));
+        renderer.fontout_pop(ctx);
+        assert_eq!(renderer.fontout_current(ctx).style.foreground, 0xFF_FFFF);
+        assert_eq!(renderer.fontout_page(ctx), 0);
+    }
+
+    #[test]
+    fn fontout_boxed_layout_wraps_and_advances() {
+        let half = |ch: char| if (ch as u32) < 128 { 10 } else { 20 };
+        let lines = layout_boxed_text("AB\nCD", 20, 0, half);
+        assert_eq!(
+            lines.placements,
+            vec![
+                BoxedPlacement { ch: 'A', x: 0, y: 0, advance: 10 },
+                BoxedPlacement { ch: 'B', x: 10, y: 0, advance: 10 },
+                BoxedPlacement { ch: 'C', x: 0, y: 20, advance: 10 },
+                BoxedPlacement { ch: 'D', x: 10, y: 20, advance: 10 },
+            ]
+        );
+        assert_eq!((lines.width, lines.height), (20, 40));
+        let wrapped = layout_boxed_text("ABC", 20, 25, |_| 10);
+        assert_eq!(
+            wrapped.placements,
+            vec![
+                BoxedPlacement { ch: 'A', x: 0, y: 0, advance: 10 },
+                BoxedPlacement { ch: 'B', x: 10, y: 0, advance: 10 },
+                BoxedPlacement { ch: 'C', x: 0, y: 20, advance: 10 },
+            ]
+        );
+        assert_eq!((wrapped.width, wrapped.height), (20, 40));
+        let leading = layout_boxed_text("ABC", 20, 5, |_| 10);
+        assert_eq!(
+            leading.placements.iter().map(|p| p.y).collect::<Vec<_>>(),
+            vec![0, 20, 40]
+        );
+        assert_eq!(leading.width, 10);
+        let mixed = layout_boxed_text("Aあ", 20, 0, half);
+        assert_eq!((mixed.width, mixed.height), (30, 20));
+        let trailing = layout_boxed_text("A\n", 20, 0, half);
+        assert_eq!(trailing.placements.len(), 1);
+        assert_eq!((trailing.width, trailing.height), (10, 40));
+        let proportional = layout_boxed_text("AB", 20, 0, |ch| if ch == 'A' { 7 } else { 13 });
+        assert_eq!(
+            proportional.placements.iter().map(|p| p.x).collect::<Vec<_>>(),
+            vec![0, 7]
+        );
+        assert_eq!(proportional.width, 20);
+        assert_eq!(fontout_font_height(0), 20);
+        assert_eq!(fontout_font_height(16), 16);
+
+        let mut renderer = TextRenderer::disabled();
+        renderer.font_locate(3, 0, 5, 7);
+        renderer.fontout_set_style(3, b"F", 20, 10, 25, 0);
+        let mut pixels = vec![0u8; 200 * 200 * 4];
+        renderer.render_fontout_unicode_scaled(
+            3,
+            "AB\nCD",
+            FontoutBox { width: None, height: None, alignment: None },
+            200,
+            200,
+            &mut pixels,
+            1,
+        );
+        assert_eq!(renderer.fontout_current(3).x, 25);
+        renderer.render_fontout_unicode_scaled(
+            3,
+            "AB\nCD",
+            FontoutBox { width: Some(30), height: Some(60), alignment: Some(-2) },
+            200,
+            200,
+            &mut pixels,
+            1,
+        );
+        assert_eq!(renderer.fontout_current(3).x, 45);
+    }
+
+    #[test]
+    fn user_font_priority_and_fallback_lookup() {
+        let user = crate::fontpatch::test_support::minimal_ttf(&['B']);
+        let game = crate::fontpatch::test_support::minimal_ttf(&['A', 'B']);
+        let renderer = TextRenderer::from_ordered_font_bytes(
+            vec![user.clone(), game.clone()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(renderer.font_count(), 2);
+        assert_eq!(renderer.font_index('B'), Some(0));
+        assert_eq!(renderer.font_index('A'), Some(1));
+
+        let reversed = TextRenderer::from_ordered_font_bytes(vec![game, user], false)
+            .unwrap();
+        assert_eq!(reversed.font_index('B'), Some(0));
+        assert_eq!(reversed.font_index('A'), Some(0));
+
+        let mut renderer = TextRenderer::from_font_bytes(
+            crate::fontpatch::test_support::minimal_ttf(&['A']),
+            vec![crate::fontpatch::test_support::minimal_ttf(&['B'])],
+        )
+        .unwrap();
+        assert_eq!(renderer.font_index('B'), Some(1));
+        renderer
+            .prepend_font_bytes(crate::fontpatch::test_support::minimal_ttf(&['A', 'B']))
+            .unwrap();
+        assert_eq!(renderer.font_count(), 3);
+        assert_eq!(renderer.font_index('A'), Some(0));
+        assert_eq!(renderer.font_index('B'), Some(0));
+        assert!(renderer.prepend_font_bytes(b"not a font".to_vec()).is_err());
+        assert_eq!(renderer.font_count(), 3);
+
+        let paths = merge_font_paths(
+            &[PathBuf::from("patch-a.ttf"), PathBuf::from("patch-b.ttf")],
+            Some(PathBuf::from("game.ttf")),
+            Some(PathBuf::from("system.ttc")),
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("patch-a.ttf"),
+                PathBuf::from("patch-b.ttf"),
+                PathBuf::from("game.ttf"),
+                PathBuf::from("system.ttc"),
+            ]
+        );
+        let deduped = merge_font_paths(
+            &[PathBuf::from("system.ttc")],
+            None,
+            Some(PathBuf::from("system.ttc")),
+        );
+        assert_eq!(deduped, vec![PathBuf::from("system.ttc")]);
+    }
+
+    #[test]
+    fn font_weight_sets_default_pseudo_bold() {
+        let mut renderer = TextRenderer::disabled();
+        let glyph = PendingGlyph {
+            ch: 'A',
+            x: 0,
+            y: 0,
+            size: 20.0,
+            horizontal_scale: 1.0,
+            vertical_scale: 1.0,
+            advance: 10,
+            foreground: 0,
+            background: -1,
+            pseudo_bold: false,
+            page_index: 0,
+        };
+        assert!(!renderer.dilate_for(&glyph));
+        renderer.set_font_weight(599);
+        assert!(!renderer.default_pseudo_bold());
+        assert!(!renderer.dilate_for(&glyph));
+        renderer.set_font_weight(600);
+        assert!(renderer.default_pseudo_bold());
+        assert!(renderer.dilate_for(&glyph));
+        renderer.set_font_weight(100);
+        assert!(!renderer.default_pseudo_bold());
+        assert!(!renderer.dilate_for(&glyph));
+        renderer.set_default_pseudo_bold(true);
+        assert!(renderer.dilate_for(&glyph));
+        let mut bold = glyph;
+        bold.pseudo_bold = true;
+        renderer.set_default_pseudo_bold(false);
+        assert!(renderer.dilate_for(&bold));
+    }
+
+    #[test]
+    fn shadow_layers_clip_to_cell() {
+        let mut pixels = vec![0u8; 10 * 10 * 4];
+        let mask = vec![255u8; 16];
+        assert!(blend_mask(
+            &mut pixels,
+            10,
+            10,
+            5,
+            5,
+            4,
+            4,
+            &mask,
+            0x00FF_FFFF,
+            Some((0, 0, 7, 7)),
+        ));
+        let alpha = |x: usize, y: usize| pixels[(y * 10 + x) * 4 + 3];
+        assert_eq!(alpha(6, 6), 255);
+        assert_eq!(alpha(7, 5), 0);
+        assert_eq!(alpha(5, 7), 0);
+        assert_eq!(intersect_bounds((0, 0, 10, 10), Some((2, 2, 5, 5))), Some((2, 2, 5, 5)));
+        assert_eq!(intersect_bounds((0, 0, 2, 2), Some((2, 2, 5, 5))), None);
+    }
+}
+
+
