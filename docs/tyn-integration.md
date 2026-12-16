@@ -1,6 +1,6 @@
 # Tyranor Next 集成说明
 
-Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。接口约定遵循 TYN 的标准启动协议（`PROTOCOL_VERSION = 1`），本页说明宿主侧的实现。Android 宿主为初次改造，当前仅有编译、单元测试与 JVM 契约测试层面的检查，设备运行待实测，见 [`CHANGELOG.md`](../CHANGELOG.md)。
+Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。接口约定遵循 TYN 的标准启动协议（`PROTOCOL_VERSION = 1`），本页说明宿主侧的实现。宿主已在 Android 15（`x86_64` MuMu 模拟器）经手动 `adb` 拉起实测《水仙十周年纪念版》五部 `800×600` 日文原版作品，其余未测项见[已知限制](#已知限制)与 [`CHANGELOG.md`](../CHANGELOG.md)。
 
 实现入口见 [Manifest](../android/app/src/main/AndroidManifest.xml)、[请求解析](../android/app/src/main/java/com/tyranor/next/majiro/MajiroLaunchRequest.java)、[目录和身份校验](../android/app/src/main/java/com/tyranor/next/majiro/MajiroLaunchActivity.java)、[身份推导](../android/app/src/main/java/com/tyranor/next/majiro/MajiroProfile.java)、[Android 原生库](../crates/android/)，行为档案定义见 [`crates/engine/src/profile.rs`](../crates/engine/src/profile.rs) 与 [`crates/engine/profiles/`](../crates/engine/profiles/)。
 
@@ -87,7 +87,7 @@ Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 | 游戏进程还在，内容有变化 | 结束 `:game` 进程，退干净后按新参数启动，回到标题画面 |
 | 游戏进程已被系统回收 | 清掉残留的任务记录，按本次参数启动（START） |
 
-重启会丢掉没存档的剧情进度。进后台（宿主收到 `suspended`）时宿主落盘一次系统进度（`majiro_system.mss`）；存档与已读记录按既有节奏写盘。只改 `LOCALE` 不触发重启，提示弹窗到下次启动游戏进程时才换语言。
+重启会丢掉没存档的剧情进度。进后台（宿主收到 `suspended`）时宿主会落盘一次系统进度（`majiro_system.mss`），同时暂停音频并释放输出流；回到前台（`resume`）时重建输出流并恢复播放；进程关闭或退出时停止全部音频并释放输出流。存档与已读记录按既有节奏写盘。只改 `LOCALE` 不触发重启，提示弹窗到下次启动游戏进程时才换语言。
 
 ## 旧参数路径
 
@@ -111,11 +111,15 @@ Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 
 1. 宿主生成 `profile = "mjo-" + 12 位小写 hex`。取游戏目录**顶层常规文件**中文件名忽略大小写以 `.arc` 结尾者，按小写文件名升序，拼接 UTF-8 指纹 `name_lower + "\0" + 十进制文件大小 + "\n"`；若顶层没有 `.arc` 但存在 `start.mjo`，使用 `start.mjo\0{size}\n`；两者都没有时报错（不是 Majiro 游戏目录）。
 2. 取指纹 SHA-256 前 6 字节的小写 hex（12 字符）。指纹只随目录数据变化，与路径无关。
-3. 原生引擎侧由 `profile` 与游戏数据判定实际引擎档案（`owarusekai` / `ruri` / `paradise` 三款已知档案），判定顺序：
+3. 原生引擎侧由 `profile` 与游戏数据判定实际引擎档案与逻辑画布尺寸（以 `owarusekai` / `ruri` / `paradise` 三款已知行为基线为基础，画布分辨率与行为代际解耦），判定顺序：
    1. 显式档案名：`profile` 为 `owarusekai`（别名 `owaru`、`ostb`）、`ruri` 或 `paradise`（别名 `fd`）时直接采用；
-   2. 已有存档魔数：`userdata/` 顶层 `majiro_*.sav` 的魔数按存档布局对应 `ruri` / `paradise`（FD）/ `owarusekai`（含 `MajiroSavV1.102` 旧布局）；
-   3. `.env` 分辨率：读游戏目录 `.env`（松散 `.env` / `*.env`，或顶层 `.arc` 内 `*.env` 成员）的 `CLIENT_WIDTH` / `CLIENT_HEIGHT`：`1280x720` → `ruri`；`1024x576` 且存在优先级 ARC 卷（`update`、`fastdata`、`scenario`、`data`、`slowdata`、`stream`、`voice` 及其 1..12 编号卷）→ `paradise`；`1024x576` 且无优先级卷 → `owarusekai`；
-   4. 无法判定时默认 `owarusekai` 并记录警告。旧参数 `PROFILE` 可显式指定上述档案名，绕过自动判定。
+   2. 已有存档魔数：`userdata/` 顶层 `majiro_*.sav` 的魔数决定行为代际与存档布局（对应 `ruri` / `paradise` / `owarusekai`，含 `MajiroSavV1.102` 旧布局）；若游戏目录 `.env` 存在有效分辨率（宽高均在 `64..=4096`），一并覆盖逻辑画布尺寸，并按目录中优先级卷情况设置 `arc_priority`；
+   3. `.env` 分辨率与 ARC 版本：按优先级顺序读取游戏目录 `.env`（松散 `.env` / `*.env`，或按 `update` → `fastdata` → 其余 `.arc` 顺序扫描顶层 `.arc` 内的 `*.env`）的 `CLIENT_WIDTH` / `CLIENT_HEIGHT`：
+      - `1280×720` → 沿用 `ruri`（1280×720，代际 105）；
+      - `1024×576` 且存在优先级 ARC 卷（`update`、`fastdata`、`scenario`、`data`、`slowdata`、`stream`、`voice` 及其 1..12 编号卷）→ 沿用 `paradise`（1024×576，代际 105）；
+      - `1024×576` 且无优先级卷 → 沿用 `owarusekai`（1024×576，代际 103）；
+      - 其他有效分辨率（如 `800×600`）：使用 `.env` 分辨率作为逻辑画布尺寸，渲染按原比例在 Surface 内居中显示（黑边填充）并同步映射触摸坐标；行为代际沿用 `EngineControls::from_archive_version` 规则——顶层存在 `MajiroArcV3` 时选 `ruri` 基线（代际 105 / `MajiroSavV1.105`），否则选 `owarusekai` 基线（代际 103 / `MajiroSavV1.103`），清除作品专属玩法标记，并按是否存在优先级卷决定 `arc_priority`；
+   4. 缺少或无法解析有效 `.env` 分辨率时，若目录存在 `MajiroArcV3` 则回退 `ruri` 基线，否则默认 `owarusekai` 并记录警告。旧参数 `PROFILE` 仍可显式指定上述档案名，绕过自动判定。
 
 ### GAME_KEY
 
@@ -154,11 +158,11 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 
 - 无屏上快捷栏：`quickBar` 字段只校验并记录。
 - Android 宿主不依赖 LibVLC，当前不提供影片解码后端；影片缺失时按引擎既有行为记录日志或跳过。
-- 输入与对话框为最小实现：触摸映射为指针（鼠标）、返回键映射为鼠标右键、硬件键盘透传；无对话框输入增强。
+- 输入与对话框为最小实现：触摸按等比居中视口映射为指针（含单击热区悬停衔接与滑块拖动）、返回键/菜单键映射为鼠标右键、硬件键盘透传；无对话框输入增强。
 - `SETTINGS_JSON` 仅 `gameLanguage` 与三项音量生效；其余字段只校验不应用。
-- `arm64-v8a` 仅编译，未真机验证；Android 宿主尚未在真机或模拟器上逐作实测，三款已列作品在 Android 上的实测等级均为「未验证」。
+- `arm64-v8a` 仅编译，未在真机实测；当前设备实测仅覆盖 Android 15 `x86_64`（MuMu 模拟器）上的《水仙十周年纪念版》五部日文原版作品，原 ReMajiro 列出的三款旧作在 Android 宿主上仍为「未验证」。
 - 原 ReMajiro 的验证记录仅限 Windows 原生桌面与 WASM 浏览器端；TYN 主 App 尚未接入 Majiro 识别，扫描与卡片拉起未验证。
-- 尚未逐作验证导入 PC 原版存档。
+- 中文补丁（`patch.toml`）挂载与导入 PC 原版存档尚未在设备上逐作实测。
 
 ## 手动调试启动
 
