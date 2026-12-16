@@ -4661,6 +4661,17 @@ impl Renderer {
                     occlusion_query_set: None,
                 },
             );
+        let (vp_x, vp_y, vp_w, vp_h) = present_viewport(
+            (self.surface_config.width, self.surface_config.height),
+            (self.internal_w, self.internal_h),
+        );
+        let max_w = self.surface_config.width.max(1) as f32;
+        let max_h = self.surface_config.height.max(1) as f32;
+        let vp_x = (vp_x as f32).clamp(0.0, (max_w - 1.0).max(0.0));
+        let vp_y = (vp_y as f32).clamp(0.0, (max_h - 1.0).max(0.0));
+        let vp_w = (vp_w as f32).clamp(1.0, (max_w - vp_x).max(1.0));
+        let vp_h = (vp_h as f32).clamp(1.0, (max_h - vp_y).max(1.0));
+        present_pass.set_viewport(vp_x, vp_y, vp_w, vp_h, 0.0, 1.0);
         present_pass.set_pipeline(&self.gpu.present_pipeline);
         present_pass.set_bind_group(0, &self.frame_bind_group, &[]);
         present_pass.set_vertex_buffer(0, present_vertex_buffer.slice(..));
@@ -5399,6 +5410,29 @@ fn texture_region(
         aspect: wgpu::TextureAspect::All,
     }
 }
+/// 计算保持原始宽高比居中呈现的物理视口 `(x, y, width, height)`。
+/// 渲染与输入坐标映射共用此函数，保证黑边居中与触摸/指针命中一致。
+pub fn present_viewport(
+    surface_size: (u32, u32),
+    internal_size: (u32, u32),
+) -> (f64, f64, f64, f64) {
+    let sw = f64::from(surface_size.0.max(1));
+    let sh = f64::from(surface_size.1.max(1));
+    let iw = f64::from(internal_size.0.max(1));
+    let ih = f64::from(internal_size.1.max(1));
+    if u64::from(surface_size.0.max(1)) * u64::from(internal_size.1.max(1))
+        == u64::from(surface_size.1.max(1)) * u64::from(internal_size.0.max(1))
+    {
+        return (0.0, 0.0, sw, sh);
+    }
+    let scale = (sw / iw).min(sh / ih);
+    let vw = (iw * scale).clamp(1.0, sw);
+    let vh = (ih * scale).clamp(1.0, sh);
+    let vx = ((sw - vw) * 0.5).max(0.0);
+    let vy = ((sh - vh) * 0.5).max(0.0);
+    (vx, vy, vw, vh)
+}
+
 fn fullscreen_vertices(internal_w: u32, internal_h: u32) -> [Vertex; 6] {
     let w = internal_w as f32;
     let h = internal_h as f32;

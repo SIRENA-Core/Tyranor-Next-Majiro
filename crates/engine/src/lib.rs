@@ -44,5 +44,5 @@ pub use render_model::{
     RenderPage, RenderQuad,
 };
 pub use render_profile::{RenderProfileConfig, RenderProfileMode, RuntimeCpuTimings};
-pub use renderer::Renderer;
+pub use renderer::{present_viewport, Renderer};
 pub use vfs::Vfs;

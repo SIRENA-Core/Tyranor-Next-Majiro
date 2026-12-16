@@ -1678,7 +1678,7 @@ fn transform_inline_bytes(bytes: &[u8]) -> Vec<u8> {
         [OPEN_QUOTE, OPEN_PAREN].concat(),
         [OPEN_QUOTE, OPEN_DOUBLE].concat(),
     ] {
-        while let Some(index) = find_bytes(&bytes, &pattern) {
+        while let Some(index) = find_sjis_bytes(&bytes, &pattern) {
             bytes.drain(index..index + 2);
         }
     }
@@ -1686,7 +1686,7 @@ fn transform_inline_bytes(bytes: &[u8]) -> Vec<u8> {
         [CLOSE_PAREN, CLOSE_QUOTE].concat(),
         [CLOSE_DOUBLE, CLOSE_QUOTE].concat(),
     ] {
-        while let Some(index) = find_bytes(&bytes, &pattern) {
+        while let Some(index) = find_sjis_bytes(&bytes, &pattern) {
             bytes.drain(index + 2..index + 4);
         }
     }
@@ -1694,26 +1694,44 @@ fn transform_inline_bytes(bytes: &[u8]) -> Vec<u8> {
         [OPEN_QUOTE, OPEN_QUOTE].concat(),
         [CLOSE_QUOTE, CLOSE_QUOTE].concat(),
     ] {
-        while let Some(index) = find_bytes(&bytes, &pattern) {
+        while let Some(index) = find_sjis_bytes(&bytes, &pattern) {
             bytes.drain(index..index + 4);
         }
     }
-    for byte in &mut bytes {
-        if *byte == b'|' {
-            *byte = b' ';
-        }
-    }
+    // 按 Shift-JIS 字符边界扫描：单字节 `|` 替换为空格，保留尾字节为 0x7C 的双字节字符
+    // （如 `0x81 0x7C` 全角减号、`0x83 0x7C` `ボ` 等），同时将 `0x81 0xF1` 转为全角空格 `0x81 0x40`。
     let mut index = 0;
-    while index + 1 < bytes.len() {
-        if bytes[index] == 0x81 && bytes[index + 1] == 0xF1 {
-            bytes[index + 1] = 0x40;
+    while index < bytes.len() {
+        if is_sjis_lead(bytes[index]) && index + 1 < bytes.len() {
+            if bytes[index] == 0x81 && bytes[index + 1] == 0xF1 {
+                bytes[index + 1] = 0x40;
+            }
+            index += 2;
+        } else {
+            if bytes[index] == b'|' {
+                bytes[index] = b' ';
+            }
+            index += 1;
         }
-        index += if is_sjis_lead(bytes[index]) { 2 } else { 1 };
     }
     bytes
 }
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+fn find_sjis_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let mut index = 0;
+    while index + needle.len() <= haystack.len() {
+        if &haystack[index..index + needle.len()] == needle {
+            return Some(index);
+        }
+        index += if is_sjis_lead(haystack[index]) && index + 1 < haystack.len() {
+            2
+        } else {
+            1
+        };
+    }
+    None
 }
 fn is_sjis_lead(byte: u8) -> bool {
     matches!(byte, 0x81..= 0x9F | 0xE0..= 0xFC)
@@ -2263,6 +2281,28 @@ mod tests {
         assert_eq!(alpha(5, 7), 0);
         assert_eq!(intersect_bounds((0, 0, 10, 10), Some((2, 2, 5, 5))), Some((2, 2, 5, 5)));
         assert_eq!(intersect_bounds((0, 0, 2, 2), Some((2, 2, 5, 5))), None);
+    }
+
+    #[test]
+    fn transform_inline_bytes_preserves_sjis_0x7c_trail_bytes() {
+        // 0x81 0x75 = 「, 0x81 0x7C = － (CP932 全角减号，尾字节 0x7C == '|'), 0x83 0x7C = ポ,
+        // 单字节 '|' 仍应替换为空格 ' '，0x81 0xF1 仍应转为全角空格 0x81 0x40。
+        let raw: &[u8] = &[
+            0x81, 0x75, // 「
+            0x81, 0x7C, // －
+            0x83, 0x7C, // ポ
+            b'|',       // ASCII '|' -> ' '
+            0x81, 0xF1, // -> 0x81 0x40 (全角空格)
+        ];
+        let transformed = transform_inline_bytes(raw);
+        assert_eq!(
+            transformed,
+            vec![0x81, 0x75, 0x81, 0x7C, 0x83, 0x7C, b' ', 0x81, 0x40]
+        );
+        let (decoded, _, had_errors) = encoding_rs::SHIFT_JIS.decode(&transformed);
+        assert!(!had_errors, "decoded had replacement errors: {decoded:?}");
+        assert!(!decoded.contains('\u{FFFD}'), "decoded contained U+FFFD: {decoded:?}");
+        assert_eq!(decoded, "「－ポ \u{3000}");
     }
 }
 

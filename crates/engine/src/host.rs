@@ -655,6 +655,15 @@ impl EngineHost {
         self.sav_layout = layout;
         self.audio.set_sav_layout(layout);
     }
+    pub fn suspend_audio(&mut self) {
+        self.audio.suspend_audio();
+    }
+    pub fn resume_audio(&mut self) {
+        self.audio.resume_audio(&self.vfs);
+    }
+    pub fn stop_audio(&mut self) {
+        self.audio.stop_all();
+    }
     pub fn set_save_store(&mut self, store: Arc<dyn SaveStore>) {
         self.storage = store;
         self.load_config_file_impl();
