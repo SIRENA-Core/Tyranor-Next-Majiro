@@ -1,6 +1,6 @@
 # Tyranor Next 集成说明
 
-Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。接口约定遵循 TYN 的标准启动协议（`PROTOCOL_VERSION = 1`），本页说明宿主侧的实现。宿主已在 Android 15（`x86_64` MuMu 模拟器）经手动 `adb` 拉起实测《水仙十周年纪念版》五部 `800×600` 日文原版作品，其余未测项见[已知限制](#已知限制)与 [`CHANGELOG.md`](../CHANGELOG.md)。
+Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。接口约定遵循 TYN 的标准启动协议（`PROTOCOL_VERSION = 1`），本页说明宿主侧的实现。宿主已在 Android 15（`x86_64` MuMu 模拟器）经手动 `adb` 拉起实测《水仙十周年纪念版》五部 `800×600` 作品（含日文原版数据及原样放入的风铃汉化组 ver1.0 现成汉化），其余未测项见[已知限制](#已知限制)与 [`CHANGELOG.md`](../CHANGELOG.md)。
 
 实现入口见 [Manifest](../android/app/src/main/AndroidManifest.xml)、[请求解析](../android/app/src/main/java/com/tyranor/next/majiro/MajiroLaunchRequest.java)、[目录和身份校验](../android/app/src/main/java/com/tyranor/next/majiro/MajiroLaunchActivity.java)、[身份推导](../android/app/src/main/java/com/tyranor/next/majiro/MajiroProfile.java)、[Android 原生库](../crates/android/)，行为档案定义见 [`crates/engine/src/profile.rs`](../crates/engine/src/profile.rs) 与 [`crates/engine/profiles/`](../crates/engine/profiles/)。
 
@@ -51,7 +51,7 @@ Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 
 | 字段 | 取值 | 宿主处理 |
 | --- | --- | --- |
-| `gameLanguage` | `auto` / `ja` / `zh-CN`，缺省或无效按 `auto` | 决定是否挂载补丁目录（游戏目录一级子目录中按名称排序第一个含 `patch.toml` 的目录）：`ja` 忽略补丁用原版数据；`auto` 找到并成功加载则挂载，失败或无补丁回退原版并记日志；`zh-CN` 必须存在可加载补丁目录，否则启动报错并提示缺少可用的中文补丁目录（`patch.toml`） |
+| `gameLanguage` | `auto` / `ja` / `zh-CN`，缺省为 `auto` | 选择原版、补丁目录或受支持的现成汉化 |
 | `bgmVolume` | int 0..100，越界夹到范围 | 映射为宿主音频主音量（0..100 对应引擎 0..1000），在引擎启动时应用；不改写游戏内保存的设置 |
 | `voiceVolume` | 同上 | 同上（语音主音量） |
 | `seVolume` | 同上 | 同上（音效主音量） |
@@ -134,7 +134,9 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 - 用 `File.getCanonicalFile` 规范化 `GAME_DIR`，要求以 `/storage/` 开头；`/sdcard/` 会解析到真实共享路径。
 - 拒绝 `Android/data/` 和 `Android/obb/` 内目录；要求目录存在且为 Majiro 游戏目录：顶层有可读的 `.arc` 文件（`MajiroArcV1` / `MajiroArcV2` / `MajiroArcV3`，含分卷）或可读的 `start.mjo`。
 - 游戏目录严格只读。存档、系统进度、设置与补丁输出全部写 `filesDir/games/<GAME_KEY>/userdata/`。
-- `gameLanguage` 选择数据来源：自动 `auto` 在存在可加载补丁目录（游戏目录一级子目录中按名称排序第一个含 `patch.toml` 的目录）时挂载，失败或无补丁回退原版并记日志；`ja` 忽略补丁使用原版数据；`zh-CN` 必须存在可加载补丁目录，否则启动报错并提示缺少可用的中文补丁目录（`patch.toml`）。
+- `ja` 忽略两类补丁。若原始归档本身已被玩家替换，宿主无法恢复缺失的原版数据。
+- `auto` 和 `zh-CN` 先加载按名称排序的第一个含 `patch.toml` 的一级子目录，缺失或加载失败时再按文件名顺序检查顶层常规 EXE，选择首个通过容器、机制、脚本与归档验证的候选。两种来源不叠加。没有可用来源时 `auto` 记录原因并使用原版，`zh-CN` 报错。
+- 现成汉化的内嵌卷参与画布判定和资源查找，配套脚本沿用源指令地址。仅增加 EXE 不影响 GAME_KEY。详见[兼容范围与存档](installed-localization.md)。
 - 补丁能力沿用原 ReMajiro：IRv1 / IRv2 翻译、高分图（整数倍缩放）、字体补丁与 FONTCHANGER `hook.ini` 等。补丁以只读方式加载。
 
 ## TYN 扫描规则
@@ -149,20 +151,20 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 
 - 协议不符（`ENGINE`、版本、`GAME_DIR`）：弹窗说明原因并返回；`PROTOCOL_VERSION` 大于 `1` 提示更新宿主。
 - 目录校验失败（不存在、不在 `/storage/`、位于 `Android/data` 或 `Android/obb`、缺少可读 `.arc` 与 `start.mjo`）：拒绝启动并提示。
-- `zh-CN` 缺少可加载补丁目录：启动报错并提示缺少可用的中文补丁目录（`patch.toml`）。
+- `zh-CN` 找不到可加载的现成汉化或 `patch.toml` 时，弹窗说明两类来源并拒绝启动。
 - 旧参数 `PROFILE` 不合命名规则，或传入的 `GAME_KEY` 与推导结果不一致：拒绝启动并提示。
-- `auto` 无补丁或补丁加载失败：回退原版并记日志。
+- `auto` 在两种中文来源均不可用时回退原版并记日志。
 - 引擎侧缺资源、未知指令或解码失败：默认记 `WARN` 后跳过或回退，继续运行；影片缺失同样按既有行为记录日志或跳过。
 
 ## 已知限制
 
 - 无屏上快捷栏：`quickBar` 字段只校验并记录。
 - Android 宿主不依赖 LibVLC，当前不提供影片解码后端；影片缺失时按引擎既有行为记录日志或跳过。
-- 输入与对话框为最小实现：触摸按等比居中视口映射为指针（含单击热区悬停衔接与滑块拖动）、返回键/菜单键映射为鼠标右键、硬件键盘透传；无对话框输入增强。
+- 输入与对话框为最小实现：触摸按等比居中视口映射为指针（含单击热区悬停衔接与滑块拖动）、返回键/菜单键映射为鼠标右键、硬件键盘透传。游戏确认框使用 Android 对话框，尚不支持文字输入。
 - `SETTINGS_JSON` 仅 `gameLanguage` 与三项音量生效；其余字段只校验不应用。
-- `arm64-v8a` 仅编译，未在真机实测；当前设备实测仅覆盖 Android 15 `x86_64`（MuMu 模拟器）上的《水仙十周年纪念版》五部日文原版作品，原 ReMajiro 列出的三款旧作在 Android 宿主上仍为「未验证」。
+- `arm64-v8a` 仅编译，未在真机实测；当前设备实测仅覆盖 Android 15 `x86_64`（MuMu 模拟器）上的《水仙十周年纪念版》五部作品（日文原版与风铃汉化组 ver1.0 现成汉化），原 ReMajiro 列出的三款旧作在 Android 宿主上仍为「未验证」。
 - 原 ReMajiro 的验证记录仅限 Windows 原生桌面与 WASM 浏览器端；TYN 主 App 尚未接入 Majiro 识别，扫描与卡片拉起未验证。
-- 中文补丁（`patch.toml`）挂载与导入 PC 原版存档尚未在设备上逐作实测。
+- `patch.toml` 补丁目录挂载与导入 PC 原版存档尚未在设备上逐作实测。
 
 ## 手动调试启动
 
