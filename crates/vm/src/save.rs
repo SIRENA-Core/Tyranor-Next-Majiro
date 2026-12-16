@@ -239,11 +239,13 @@ impl Vm {
             .split(|byte| *byte == 0)
             .next()
             .unwrap_or(description);
-        let mut len = description.len().min(self.save_description.len() - 1);
-        if let Ok(text) = std::str::from_utf8(description) {
-            while !text.is_char_boundary(len) {
-                len -= 1;
+        let max_len = self.save_description.len() - 1;
+        let mut len = 0usize;
+        for unit in crate::strings::char_units(description) {
+            if len + unit.len() > max_len {
+                break;
             }
+            len += unit.len();
         }
         self.save_description[..len].copy_from_slice(&description[..len]);
     }

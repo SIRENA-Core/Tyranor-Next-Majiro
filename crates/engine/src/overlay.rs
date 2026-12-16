@@ -128,14 +128,24 @@ impl Overlay {
 
 impl Tables {
     pub(crate) fn operand(&self, name: &[u8], crc: u32, ip: usize) -> Option<&ScriptOperand> {
-        let table = self
-            .tables
-            .get(&std::str::from_utf8(name).ok()?.to_lowercase())?;
+        let key = normalized_script_key(name);
+        let table = self.tables.get(&key)?;
         if table.crc != crc {
             return None;
         }
         table.operands.get(&ip)
     }
+}
+
+fn normalized_script_key(name: &[u8]) -> String {
+    let raw = name.split(|&b| b == 0).next().unwrap_or(name);
+    let decoded = match std::str::from_utf8(raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => encoding_rs::SHIFT_JIS.decode(raw).0,
+    };
+    let leaf = decoded.rsplit(['/', '\\']).next().unwrap_or(&decoded);
+    let stem = leaf.rsplit_once('.').map_or(leaf, |(stem, _)| stem);
+    format!("{}.mjo", stem.to_lowercase())
 }
 
 fn operands(code: &[u8], rows: Vec<Row>) -> HashMap<usize, ScriptOperand> {
@@ -164,4 +174,41 @@ fn operands(code: &[u8], rows: Vec<Row>) -> HashMap<usize, ScriptOperand> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_operand_normalizes_missing_extension_case_and_nul() {
+        let mut tables = Tables::default();
+        let mut ops = HashMap::new();
+        ops.insert(0x12, ScriptOperand::Push("中文".into()));
+        tables.tables.insert(
+            "nar1_00.mjo".into(),
+            Table {
+                crc: 0x1234_5678,
+                operands: ops,
+            },
+        );
+        for query in [
+            b"nar1_00".as_slice(),
+            b"NAR1_00",
+            b"nar1_00.MJO",
+            b"nar1_00.mjo\0",
+            b"dir/nar1_00",
+        ] {
+            assert!(
+                matches!(
+                    tables.operand(query, 0x1234_5678, 0x12),
+                    Some(ScriptOperand::Push(s)) if s == "中文"
+                ),
+                "expected hit for {:?}",
+                String::from_utf8_lossy(query)
+            );
+        }
+        assert!(tables.operand(b"nar1_00", 0xDEAD_BEEF, 0x12).is_none());
+        assert!(tables.operand(b"nar1_01", 0x1234_5678, 0x12).is_none());
+    }
 }
