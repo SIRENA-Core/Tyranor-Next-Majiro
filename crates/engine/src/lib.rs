@@ -20,6 +20,7 @@ pub mod engine_controls;
 pub mod fontpatch;
 pub mod gpu;
 pub mod host;
+pub mod installed;
 pub mod patch;
 pub mod platform_services;
 pub mod profile;
