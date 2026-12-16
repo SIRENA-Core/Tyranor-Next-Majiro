@@ -77,13 +77,20 @@ impl EngineHost {
         text: &[u8],
         default_input: Option<&[u8]>,
     ) -> vm::host::DialogResponse {
-        let title_text = super::text_files::sjis_to_string(title);
+        let display = |bytes: &[u8]| {
+            if self.vfs.overlay.is_some() {
+                vm::strings::display_text(vm::strings::cstr(bytes))
+            } else {
+                super::text_files::sjis_to_string(bytes)
+            }
+        };
+        let title_text = display(title);
         let title_text = if title_text.is_empty() && flags & 0x0001_0000 == 0 {
             crate::platform_services::app_name().to_string()
         } else {
             title_text
         };
-        let text = super::text_files::sjis_to_string(text);
+        let text = display(text);
         let default_input = default_input.map(super::text_files::sjis_to_string);
         let flags = dialog_flags(
             flags,

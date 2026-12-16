@@ -231,6 +231,10 @@ impl Host for EngineHost {
         self.set_selected_font_face(current, mode);
         self.selected_font_face.clone()
     }
+    fn script_operand(&self, name: &[u8], crc: u32, ip: usize) -> Option<&vm::host::ScriptOperand> {
+        self.vfs.overlay.as_ref()?;
+        self.installed_tables.operand(name, crc, ip)
+    }
     fn load_script(&mut self, name: &str) -> Option<LoadedScript> {
         self.load_script_impl(name)
     }

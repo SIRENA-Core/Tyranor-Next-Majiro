@@ -21,6 +21,7 @@ pub mod fontpatch;
 pub mod gpu;
 pub mod host;
 pub mod installed;
+pub mod overlay;
 pub mod patch;
 pub mod platform_services;
 pub mod profile;
