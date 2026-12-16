@@ -167,6 +167,25 @@ impl GameProfile {
     pub const fn save_generation(&self) -> u8 {
         self.controls.save_generation
     }
+    /// 返回覆写逻辑画布分辨率后的档案副本（不改行为代际与存档布局）。
+    pub const fn with_dimensions(mut self, internal_w: u32, internal_h: u32) -> Self {
+        self.internal_w = internal_w;
+        self.internal_h = internal_h;
+        self
+    }
+    /// 返回覆写 ARC 卷挂载优先级后的档案副本。
+    pub const fn with_arc_priority(
+        mut self,
+        arc_priority: Option<&'static [&'static str]>,
+    ) -> Self {
+        self.arc_priority = arc_priority;
+        self
+    }
+    /// 清除特定作品私有的通关标志配置，用于通用目录推导结果。
+    pub const fn without_gameplay_flags(mut self) -> Self {
+        self.gameplay_flags = None;
+        self
+    }
     pub const OWARUSEKAI: GameProfile = GameProfile::from_record(RECORD_OWARUSEKAI);
     pub const RURI: GameProfile = GameProfile::from_record(RECORD_RURI);
     pub const PARADISE: GameProfile = GameProfile::from_record(RECORD_PARADISE);

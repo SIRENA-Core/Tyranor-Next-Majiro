@@ -74,7 +74,7 @@ pub struct GameSession {
     vm: Box<Vm>,
     host: Box<EngineHost>,
     renderer: Box<Renderer>,
-    profile: &'static GameProfile,
+    profile: GameProfile,
     step_budget: usize,
     boot_phase: BootPhase,
     start_script_idx: usize,
@@ -88,7 +88,7 @@ impl GameSession {
     pub fn bootstrap(
         mut host: EngineHost,
         renderer: Renderer,
-        profile: &'static GameProfile,
+        profile: &GameProfile,
         step_budget: usize,
     ) -> Self {
         let mut vm = Vm::new();
@@ -134,7 +134,7 @@ impl GameSession {
             vm: Box::new(vm),
             host: Box::new(host),
             renderer: Box::new(renderer),
-            profile,
+            profile: *profile,
             step_budget,
             boot_phase: BootPhase::Init,
             start_script_idx: start_idx,
@@ -150,6 +150,9 @@ impl GameSession {
     }
     pub fn pointer_client_position(&self) -> (i32, i32) {
         self.host.pointer_client_position()
+    }
+    pub fn hotspot_hover_pending_at(&self, x: i32, y: i32) -> bool {
+        self.host.hotspot_hover_pending_at(x, y)
     }
     pub fn on_frame(&mut self) -> FrameOutcome {
         let budget = self.step_budget;
@@ -288,7 +291,7 @@ impl GameSession {
                         .start_scene(start_idx, main_off, "$main@GLOBAL")
                         .and_then(|()| invoke_hot_reset(
                             self.vm.as_mut(),
-                            self.profile,
+                            &self.profile,
                             0,
                             0,
                         ))
@@ -319,7 +322,7 @@ impl GameSession {
                     match begin_outer_scene_cycle(
                         self.vm.as_mut(),
                         self.host.as_mut(),
-                        self.profile,
+                        &self.profile,
                         start_idx,
                         main_off,
                     ) {
@@ -365,7 +368,7 @@ impl GameSession {
                     match begin_outer_scene_cycle(
                         self.vm.as_mut(),
                         self.host.as_mut(),
-                        self.profile,
+                        &self.profile,
                         start_idx,
                         main_off,
                     ) {
@@ -566,6 +569,15 @@ impl GameSession {
     ) -> Result<(), String> {
         self.renderer.resume_surface(window)
     }
+    pub fn suspend_audio(&mut self) {
+        self.host.suspend_audio();
+    }
+    pub fn resume_audio(&mut self) {
+        self.host.resume_audio();
+    }
+    pub fn stop_audio(&mut self) {
+        self.host.stop_audio();
+    }
     pub fn persist_and_quit(&mut self) -> bool {
         self.vm.persist_system_state(self.host.as_mut())
     }
@@ -693,10 +705,9 @@ pub fn window_to_logical(
     internal_w: u32,
     internal_h: u32,
 ) -> (i32, i32) {
-    let width = size.0.max(1) as f64;
-    let height = size.1.max(1) as f64;
-    let x = (position.0 * f64::from(internal_w) / width).floor() as i32;
-    let y = (position.1 * f64::from(internal_h) / height).floor() as i32;
+    let (vx, vy, vw, vh) = engine::present_viewport(size, (internal_w, internal_h));
+    let x = ((position.0 - vx) * f64::from(internal_w) / vw).floor() as i32;
+    let y = ((position.1 - vy) * f64::from(internal_h) / vh).floor() as i32;
     (x.clamp(0, internal_w as i32 - 1), y.clamp(0, internal_h as i32 - 1))
 }
 pub fn logical_to_window(
@@ -705,11 +716,10 @@ pub fn logical_to_window(
     internal_w: u32,
     internal_h: u32,
 ) -> (f64, f64) {
-    let width = f64::from(size.0.max(1));
-    let height = f64::from(size.1.max(1));
+    let (vx, vy, vw, vh) = engine::present_viewport(size, (internal_w, internal_h));
     (
-        f64::from(position.0) * width / f64::from(internal_w),
-        f64::from(position.1) * height / f64::from(internal_h),
+        vx + f64::from(position.0) * vw / f64::from(internal_w),
+        vy + f64::from(position.1) * vh / f64::from(internal_h),
     )
 }
 #[cfg(test)]
@@ -766,6 +776,32 @@ mod tests {
         gate.record(now + std::time::Duration::from_secs(10));
         assert!(!gate.due(now + SYSTEM_PERSIST_INTERVAL));
         assert!(gate.due(now + std::time::Duration::from_secs(10) + SYSTEM_PERSIST_INTERVAL));
+    }
+    #[test]
+    fn present_viewport_and_pointer_mapping_preserve_aspect_ratio() {
+        // 800x600 (4:3) on 1920x1080 (16:9): centered pillarbox (240, 0, 1440, 1080).
+        let vp = engine::present_viewport((1920, 1080), (800, 600));
+        assert_eq!(vp, (240.0, 0.0, 1440.0, 1080.0));
+        assert_eq!(window_to_logical((240.0, 0.0), (1920, 1080), 800, 600), (0, 0));
+        assert_eq!(window_to_logical((960.0, 540.0), (1920, 1080), 800, 600), (400, 300));
+        // Left black bar clamps to 0, right black bar clamps to 799.
+        assert_eq!(window_to_logical((100.0, 540.0), (1920, 1080), 800, 600), (0, 300));
+        assert_eq!(window_to_logical((1800.0, 540.0), (1920, 1080), 800, 600), (799, 300));
+        let (wx, wy) = logical_to_window((266, 517), (1920, 1080), 800, 600);
+        assert_eq!(window_to_logical((wx + 0.5, wy + 0.5), (1920, 1080), 800, 600), (266, 517));
+
+        // 1280x720 (16:9) on 2560x1600 (16:10 tablet): centered letterbox (0, 80, 2560, 1440).
+        let vp_tablet = engine::present_viewport((2560, 1600), (1280, 720));
+        assert_eq!(vp_tablet, (0.0, 80.0, 2560.0, 1440.0));
+        assert_eq!(window_to_logical((1280.0, 800.0), (2560, 1600), 1280, 720), (640, 360));
+        assert_eq!(window_to_logical((1280.0, 20.0), (2560, 1600), 1280, 720), (640, 0));
+        assert_eq!(window_to_logical((1280.0, 1580.0), (2560, 1600), 1280, 720), (640, 719));
+
+        // Matching 16:9 keeps full viewport with no bars.
+        assert_eq!(
+            engine::present_viewport((1920, 1080), (1024, 576)),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
     }
 }
 
