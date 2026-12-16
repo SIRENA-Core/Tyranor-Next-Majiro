@@ -127,6 +127,7 @@ impl crate::exec::Vm {
                 wait_present_epoch: None,
                 wait_fast_interrupt: false,
                 text_line_pending: false,
+                reflow: None,
             });
         self.switch_ctx(prev_ctx);
         self.stack.push(Value::int(new_func_id as i32));

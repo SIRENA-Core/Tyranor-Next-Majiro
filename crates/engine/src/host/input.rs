@@ -215,6 +215,21 @@ impl EngineHost {
     pub fn pointer_client_position(&self) -> (i32, i32) {
         self.mouse_pos
     }
+    /// 判断指定逻辑坐标是否命中尚未进入 hover 态（`state == 0`）的热区。
+    pub fn hotspot_hover_pending_at(&self, x: i32, y: i32) -> bool {
+        let absolute = (
+            x.saturating_add(self.viewport_offset.0),
+            y.saturating_add(self.viewport_offset.1),
+        );
+        self.input_contexts.values().any(|state| {
+            let relative = (
+                absolute.0.saturating_sub(state.origin.0),
+                absolute.1.saturating_sub(state.origin.1),
+            );
+            hotspot_hit(&state.hotspots, relative)
+                .is_some_and(|index| state.hotspots[index].state == 0)
+        })
+    }
     pub(super) fn cursor_inside_impl(&mut self) -> bool {
         self.cursor_inside && self.mouse_x_impl() >= 0 && self.mouse_y_impl() >= 0
             && self.mouse_x_impl() < self.internal_w as i32

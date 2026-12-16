@@ -8,46 +8,112 @@ use std::path::{Path, PathBuf};
 const PRIORITY_VOLUMES: [&str; 7] = [
     "update", "fastdata", "scenario", "data", "slowdata", "stream", "voice",
 ];
+const MIN_CANVAS_DIM: u32 = 64;
+const MAX_CANVAS_DIM: u32 = 4096;
 
-/// 解析作品档案：显式名 → 存档魔数 → `.env` 分辨率（松散文件/ARC 成员）→ 保守默认。
-///
-/// 任何一步失败都只记日志并继续下一优先级；最终无法判定时回退 `OWARUSEKAI` 并 warn。
+/// 解析作品档案：显式名优先；自动模式下将「行为代际」与「`.env` 画布分辨率」分开判定：
+/// 1. 显式档案名（`owarusekai` / `ruri` / `paradise` 及其别名）直接返回静态档案；
+/// 2. 已有存档魔数决定行为代际与存档布局，再叠加 `.env` 有效画布分辨率（保证二次启动一致）；
+/// 3. 无存档时保留 `1280x720` / `1024x576` 原有映射；
+/// 4. 其余有效 `.env` 分辨率（如 `800x600`）或缺失 `.env` 时，按 ARC 版本兜底规则
+///    （`EngineControls::from_archive_version`：ARC v3 → 105 / `RURI`，其余 → 103 / `OWARUSEKAI`）
+///    与优先级卷名判定行为代际，并将 `.env` 有效分辨率作为逻辑画布尺寸。
 pub fn resolve_game_profile(
     profile: &str,
     root: &Path,
     save_dir: &Path,
-) -> &'static GameProfile {
+) -> GameProfile {
+    resolve_with_overlay(profile, root, save_dir, None)
+}
+
+pub fn resolve_with_overlay(profile: &str, root: &Path, save_dir: &Path, overlay: Option<&engine::overlay::Overlay>) -> GameProfile {
     let supplied = profile.trim();
     if let Some(resolved) = explicit_profile(supplied) {
         eprintln!(
-            "[PROFILE] explicit profile {supplied:?} -> {}", resolved.bin_name
+            "[PROFILE] explicit profile {supplied:?} -> {} ({}x{})",
+            resolved.bin_name, resolved.internal_w, resolved.internal_h
         );
-        return resolved;
+        return *resolved;
     }
     if !supplied.is_empty() && !supplied.eq_ignore_ascii_case("auto") {
         eprintln!("[PROFILE] unknown profile {supplied:?}; auto-detecting");
     }
-    if let Some(resolved) = profile_from_saves(save_dir) {
+    let env_dims = overlay.and_then(|o| o.env_dimensions(parse_env_dimensions))
+        .or_else(|| detect_client_dimensions(root));
+    let priority_volumes = overlay.is_some_and(|o| o.has_volumes()) || has_priority_volume(root);
+
+    if let Some(base) = profile_from_saves(save_dir) {
+        let mut resolved = *base;
+        if priority_volumes && resolved.arc_priority.is_none() {
+            resolved = resolved.with_arc_priority(Some(&PRIORITY_VOLUMES));
+        }
+        if let Some((width, height)) = env_dims {
+            if (width, height) != (resolved.internal_w, resolved.internal_h) {
+                eprintln!(
+                    "[PROFILE] applying .env canvas {}x{} onto save-selected profile {}",
+                    width, height, resolved.bin_name
+                );
+                resolved = resolved
+                    .with_dimensions(width, height)
+                    .without_gameplay_flags();
+            }
+        }
         return resolved;
     }
-    match detect_client_dimensions(root) {
-        Some(dimensions) => {
-            if let Some(resolved) = profile_from_dimensions(dimensions, root) {
-                return resolved;
-            }
-            eprintln!(
-                "[PROFILE] ambiguous: resolution {}x{} has no known profile mapping; defaulting to {}",
-                dimensions.0, dimensions.1, GameProfile::OWARUSEKAI.bin_name
-            );
+
+    if let Some(dimensions) = env_dims {
+        if let Some(resolved) = profile_from_dimensions(dimensions, priority_volumes) {
+            return *resolved;
         }
-        None => {
-            eprintln!(
-                "[PROFILE] ambiguous: no explicit profile, save magic, or .env resolution; defaulting to {}",
-                GameProfile::OWARUSEKAI.bin_name
-            );
-        }
+        let max_arc = detect_max_arc_version(root);
+        let base = if overlay.is_some_and(|o| o.has_v3()) || max_arc.unwrap_or(0) >= 3 {
+            GameProfile::RURI
+        } else {
+            GameProfile::OWARUSEKAI
+        };
+        let resolved = base
+            .with_dimensions(dimensions.0, dimensions.1)
+            .with_arc_priority(priority_volumes.then_some(PRIORITY_VOLUMES.as_slice()))
+            .without_gameplay_flags();
+        eprintln!(
+            "[PROFILE] generic .env resolution {}x{} (arc_v={:?}, priority_volumes={}) -> base={} gen={} sav={}",
+            resolved.internal_w,
+            resolved.internal_h,
+            max_arc,
+            priority_volumes,
+            resolved.bin_name,
+            resolved.save_generation(),
+            std::str::from_utf8(&resolved.sav.magic[..]).unwrap_or("?"),
+        );
+        return resolved;
     }
-    &GameProfile::OWARUSEKAI
+
+    let max_arc = detect_max_arc_version(root);
+    if max_arc.unwrap_or(0) >= 3 || priority_volumes {
+        let base = if overlay.is_some_and(|o| o.has_v3()) || max_arc.unwrap_or(0) >= 3 {
+            GameProfile::RURI
+        } else {
+            GameProfile::OWARUSEKAI
+        };
+        let resolved = base
+            .with_arc_priority(priority_volumes.then_some(PRIORITY_VOLUMES.as_slice()))
+            .without_gameplay_flags();
+        eprintln!(
+            "[PROFILE] missing valid .env resolution (arc_v={:?}, priority_volumes={}); defaulting to base={} ({}x{})",
+            max_arc,
+            priority_volumes,
+            resolved.bin_name,
+            resolved.internal_w,
+            resolved.internal_h,
+        );
+        return resolved;
+    }
+
+    eprintln!(
+        "[PROFILE] ambiguous: no explicit profile, save magic, or .env resolution; defaulting to {}",
+        GameProfile::OWARUSEKAI.bin_name
+    );
+    GameProfile::OWARUSEKAI
 }
 
 fn explicit_profile(profile: &str) -> Option<&'static GameProfile> {
@@ -104,7 +170,7 @@ fn profile_from_saves(save_dir: &Path) -> Option<&'static GameProfile> {
 
 fn profile_from_dimensions(
     (width, height): (u32, u32),
-    root: &Path,
+    priority_volumes: bool,
 ) -> Option<&'static GameProfile> {
     match (width, height) {
         (1280, 720) => {
@@ -112,14 +178,14 @@ fn profile_from_dimensions(
             Some(&GameProfile::RURI)
         }
         (1024, 576) => {
-            if has_priority_volume(root) {
+            if priority_volumes {
                 eprintln!(
                     "[PROFILE] .env resolution 1024x576 with priority volume arc -> paradise"
                 );
                 Some(&GameProfile::PARADISE)
             } else {
                 eprintln!(
-                    "[PROFILE] .env resolution 1024x576 without priority volume arc -> owrusekai"
+                    "[PROFILE] .env resolution 1024x576 without priority volume arc -> owarusekai"
                 );
                 Some(&GameProfile::OWARUSEKAI)
             }
@@ -155,7 +221,14 @@ fn arc_env_dimensions(root: &Path) -> Option<(u32, u32)> {
         .into_iter()
         .filter(|(name, _)| name.to_lowercase().ends_with(".arc"))
         .collect();
-    arcs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    // 优先卷顺序（如 update.arc 覆盖 fastdata.arc）在前，其余按小写文件名升序。
+    arcs.sort_by(|a, b| {
+        let rank_a = priority_volume_rank(&a.0);
+        let rank_b = priority_volume_rank(&b.0);
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
     for (name, path) in arcs {
         let Ok(index) = ArcIndex::open(&path) else {
             continue;
@@ -178,6 +251,56 @@ fn arc_env_dimensions(root: &Path) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// 读取顶层 `.arc` 魔数头（`MajiroArcV1/V2/V3.000`），返回最高 ARC 主版本号。
+fn detect_max_arc_version(root: &Path) -> Option<u8> {
+    let mut max_version: Option<u8> = None;
+    for (name, path) in top_level_files(root) {
+        if !name.to_lowercase().ends_with(".arc") {
+            continue;
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut header = [0u8; 16];
+        if file.read_exact(&mut header).is_err() {
+            continue;
+        }
+        let version = match &header[..15] {
+            b"MajiroArcV1.000" => Some(1),
+            b"MajiroArcV2.000" => Some(2),
+            b"MajiroArcV3.000" => Some(3),
+            _ => None,
+        };
+        if let Some(version) = version {
+            max_version = Some(max_version.map_or(version, |prev| prev.max(version)));
+        }
+    }
+    max_version
+}
+
+fn priority_volume_rank(name: &str) -> (usize, u32) {
+    let lower = name.to_lowercase();
+    let Some(stem) = lower.strip_suffix(".arc") else {
+        return (PRIORITY_VOLUMES.len(), u32::MAX);
+    };
+    for (rank, base) in PRIORITY_VOLUMES.iter().enumerate() {
+        let Some(suffix) = stem.strip_prefix(base) else {
+            continue;
+        };
+        if suffix.is_empty() {
+            return (rank, 0);
+        }
+        if suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Ok(number) = suffix.parse::<u32>() {
+                if (1..=12).contains(&number) {
+                    return (rank, number);
+                }
+            }
+        }
+    }
+    (PRIORITY_VOLUMES.len(), u32::MAX)
 }
 
 fn top_level_files(root: &Path) -> Vec<(String, PathBuf)> {
@@ -248,7 +371,12 @@ pub fn parse_env_dimensions(text: &str) -> Option<(u32, u32)> {
         }
     }
     match (width, height) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+        (Some(width), Some(height))
+            if (MIN_CANVAS_DIM..=MAX_CANVAS_DIM).contains(&width)
+                && (MIN_CANVAS_DIM..=MAX_CANVAS_DIM).contains(&height) =>
+        {
+            Some((width, height))
+        }
         _ => None,
     }
 }
@@ -441,6 +569,36 @@ mod tests {
         out
     }
 
+    fn arc_v3_fixture(members: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut names = Vec::new();
+        for (name, _) in members {
+            names.extend_from_slice(name);
+            names.push(0);
+        }
+        let names_off = 0x1C + members.len() * 16;
+        let data_off = names_off + names.len();
+        let mut table = Vec::new();
+        let mut cursor = data_off;
+        for (name, payload) in members {
+            let hash = u64::from(formats::crypto::crc32(name));
+            table.extend_from_slice(&hash.to_le_bytes());
+            table.extend_from_slice(&(cursor as u32).to_le_bytes());
+            table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cursor += payload.len();
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MajiroArcV3.000\0");
+        out.extend_from_slice(&(members.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(names_off as u32).to_le_bytes());
+        out.extend_from_slice(&(data_off as u32).to_le_bytes());
+        out.extend_from_slice(&table);
+        out.extend_from_slice(&names);
+        for (_, payload) in members {
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
     fn save_magic(layout: &SavLayout) -> Vec<u8> {
         let mut bytes = vec![0u8; 16];
         bytes[..15].copy_from_slice(&layout.magic[..]);
@@ -453,18 +611,18 @@ mod tests {
         for name in ["owarusekai", "OWARU", "ostb", " OStb "] {
             assert_eq!(
                 resolve_game_profile(name, nowhere, nowhere),
-                &GameProfile::OWARUSEKAI,
+                GameProfile::OWARUSEKAI,
                 "{name}"
             );
         }
         assert_eq!(
             resolve_game_profile("Ruri", nowhere, nowhere),
-            &GameProfile::RURI
+            GameProfile::RURI
         );
         for name in ["paradise", "FD", "Paradise"] {
             assert_eq!(
                 resolve_game_profile(name, nowhere, nowhere),
-                &GameProfile::PARADISE,
+                GameProfile::PARADISE,
                 "{name}"
             );
         }
@@ -473,10 +631,10 @@ mod tests {
     #[test]
     fn save_magic_selects_profile_before_env() {
         for (layout, expected) in [
-            (SavLayout::RURI, &GameProfile::RURI),
-            (SavLayout::FD, &GameProfile::PARADISE),
-            (SavLayout::OWARUSEKAI, &GameProfile::OWARUSEKAI),
-            (SavLayout::V102, &GameProfile::OWARUSEKAI),
+            (SavLayout::RURI, GameProfile::RURI),
+            (SavLayout::FD, GameProfile::PARADISE),
+            (SavLayout::OWARUSEKAI, GameProfile::OWARUSEKAI),
+            (SavLayout::V102, GameProfile::OWARUSEKAI),
         ] {
             let root = TempDir::new("save-root");
             let save_dir = TempDir::new("save-dir");
@@ -487,13 +645,30 @@ mod tests {
             .unwrap();
             fs::write(save_dir.path().join("majiro_000.sav"), save_magic(&layout))
                 .unwrap();
+            let resolved = resolve_game_profile("auto", root.path(), save_dir.path());
+            assert_eq!(resolved.bin_name, expected.bin_name, "{:?}", layout.magic);
+            assert_eq!(resolved.sav, expected.sav, "{:?}", layout.magic);
             assert_eq!(
-                resolve_game_profile("auto", root.path(), save_dir.path()),
-                expected,
+                resolved.save_generation(),
+                expected.save_generation(),
                 "{:?}",
                 layout.magic
             );
+            assert_eq!((resolved.internal_w, resolved.internal_h), (1024, 576));
         }
+
+        // 无 .env 时保留存档所选档案的默认分辨率。
+        let root = TempDir::new("save-no-env");
+        let save_dir = TempDir::new("save-no-env-dir");
+        fs::write(
+            save_dir.path().join("majiro_000.sav"),
+            save_magic(&SavLayout::RURI),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_game_profile("auto", root.path(), save_dir.path()),
+            GameProfile::RURI
+        );
     }
 
     #[test]
@@ -511,7 +686,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), save_dir.path()),
-            &GameProfile::PARADISE
+            GameProfile::PARADISE
         );
     }
 
@@ -525,7 +700,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::RURI
+            GameProfile::RURI
         );
 
         let root = TempDir::new("loose-owarusekai");
@@ -536,7 +711,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::OWARUSEKAI
+            GameProfile::OWARUSEKAI
         );
 
         let root = TempDir::new("loose-paradise");
@@ -548,7 +723,7 @@ mod tests {
         fs::write(root.path().join("data.arc"), b"not a real archive").unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::PARADISE
+            GameProfile::PARADISE
         );
     }
 
@@ -568,7 +743,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::RURI
+            GameProfile::RURI
         );
 
         let root = TempDir::new("arc-owarusekai");
@@ -582,7 +757,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::OWARUSEKAI
+            GameProfile::OWARUSEKAI
         );
 
         let root = TempDir::new("arc-paradise");
@@ -596,27 +771,131 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::PARADISE
+            GameProfile::PARADISE
         );
     }
 
     #[test]
-    fn unknown_or_missing_resolution_defaults_to_owarusekai() {
+    fn generic_resolutions_use_env_canvas_and_arc_generation() {
+        // 800x600 + ARC v3 + priority volumes -> canvas 800x600, gen 105 (RURI sav), priority volumes on.
+        let root = TempDir::new("generic-800x600-v3");
+        let save_dir = TempDir::new("generic-800x600-v3-save");
+        fs::write(
+            root.path().join("fastdata.arc"),
+            arc_v3_fixture(&[(
+                b"majiro.env",
+                b"CLIENT_WIDTH\t800\r\nCLIENT_HEIGHT\t600\r\n",
+            )]),
+        )
+        .unwrap();
+        let resolved = resolve_game_profile("auto", root.path(), save_dir.path());
+        assert_eq!((resolved.internal_w, resolved.internal_h), (800, 600));
+        assert_eq!(resolved.save_generation(), 105);
+        assert_eq!(resolved.sav, SavLayout::RURI);
+        assert_eq!(resolved.bin_name, GameProfile::RURI.bin_name);
+        assert!(resolved.arc_priority.is_some());
+        assert!(resolved.gameplay_flags.is_none());
+
+        // 二次启动已有 1.105 存档：保持 800x600 画布、105 代际与相同 bin_name/config_file。
+        fs::write(
+            save_dir.path().join("majiro_000.sav"),
+            save_magic(&SavLayout::RURI),
+        )
+        .unwrap();
+        let relaunch = resolve_game_profile("auto", root.path(), save_dir.path());
+        assert_eq!(relaunch, resolved);
+
+        // 导入旧 1.103 存档的 800x600 作品：按存档保持 103 代际，同时保留 800x600 与优先级卷。
+        let legacy_save_dir = TempDir::new("generic-800x600-v103-save");
+        fs::write(
+            legacy_save_dir.path().join("majiro_000.sav"),
+            save_magic(&SavLayout::OWARUSEKAI),
+        )
+        .unwrap();
+        let with_legacy_save =
+            resolve_game_profile("auto", root.path(), legacy_save_dir.path());
+        assert_eq!((with_legacy_save.internal_w, with_legacy_save.internal_h), (800, 600));
+        assert_eq!(with_legacy_save.save_generation(), 103);
+        assert_eq!(with_legacy_save.sav, SavLayout::OWARUSEKAI);
+        assert!(with_legacy_save.arc_priority.is_some());
+        assert!(with_legacy_save.gameplay_flags.is_none());
+
+        // 800x600 + ARC v2（非优先卷）-> canvas 800x600, gen 103, 无优先卷。
+        let root_v2 = TempDir::new("generic-800x600-v2");
+        fs::write(
+            root_v2.path().join("main.arc"),
+            arc_fixture(&[(
+                b"majiro.env",
+                b"CLIENT_WIDTH 800\nCLIENT_HEIGHT 600\n",
+            )]),
+        )
+        .unwrap();
+        let resolved_v2 = resolve_game_profile("auto", root_v2.path(), root_v2.path());
+        assert_eq!((resolved_v2.internal_w, resolved_v2.internal_h), (800, 600));
+        assert_eq!(resolved_v2.save_generation(), 103);
+        assert_eq!(resolved_v2.sav, SavLayout::OWARUSEKAI);
+        assert!(resolved_v2.arc_priority.is_none());
+        assert!(resolved_v2.gameplay_flags.is_none());
+
+        // update.arc 的 .env 优先于 fastdata.arc。
+        let root_update = TempDir::new("generic-update-env");
+        fs::write(
+            root_update.path().join("fastdata.arc"),
+            arc_v3_fixture(&[(b"majiro.env", b"CLIENT_WIDTH 640\nCLIENT_HEIGHT 480\n")]),
+        )
+        .unwrap();
+        fs::write(
+            root_update.path().join("update.arc"),
+            arc_v3_fixture(&[(b"majiro.env", b"CLIENT_WIDTH 800\nCLIENT_HEIGHT 600\n")]),
+        )
+        .unwrap();
+        let resolved_update =
+            resolve_game_profile("auto", root_update.path(), root_update.path());
+        assert_eq!((resolved_update.internal_w, resolved_update.internal_h), (800, 600));
+    }
+
+    #[test]
+    fn unknown_or_missing_or_abnormal_resolution_behaves_safely() {
+        // 1920x1080 松散 .env（无 ARC v3）-> 1920x1080 画布 + 103 代际。
         let root = TempDir::new("unknown-resolution");
         fs::write(
             root.path().join(".env"),
             "CLIENT_WIDTH 1920\nCLIENT_HEIGHT 1080\n",
         )
         .unwrap();
+        let resolved = resolve_game_profile("auto", root.path(), root.path());
+        assert_eq!((resolved.internal_w, resolved.internal_h), (1920, 1080));
+        assert_eq!(resolved.save_generation(), 103);
+        assert_eq!(resolved.sav, SavLayout::OWARUSEKAI);
+        assert!(resolved.gameplay_flags.is_none());
+
+        // 异常分辨率（过小/过大）被忽略并回退。
+        let bad_small = TempDir::new("bad-small-env");
+        fs::write(
+            bad_small.path().join(".env"),
+            "CLIENT_WIDTH 32\nCLIENT_HEIGHT 24\n",
+        )
+        .unwrap();
         assert_eq!(
-            resolve_game_profile("auto", root.path(), root.path()),
-            &GameProfile::OWARUSEKAI
+            resolve_game_profile("auto", bad_small.path(), bad_small.path()),
+            GameProfile::OWARUSEKAI
+        );
+
+        let bad_large = TempDir::new("bad-large-env");
+        fs::write(
+            bad_large.path().join(".env"),
+            "CLIENT_WIDTH 99999\nCLIENT_HEIGHT 99999\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_game_profile("auto", bad_large.path(), bad_large.path()),
+            GameProfile::OWARUSEKAI
         );
 
         let root = TempDir::new("no-signals");
         assert_eq!(
             resolve_game_profile("x", root.path(), root.path()),
-            &GameProfile::OWARUSEKAI
+            GameProfile::OWARUSEKAI
         );
     }
 

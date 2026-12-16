@@ -46,10 +46,27 @@ pub(crate) fn sjis_mbsicmp(a: &[u8], b: &[u8], case: StringCase) -> i32 {
 pub(crate) fn c_string_concat(left: &[u8], right: &[u8]) -> Vec<u8> {
     let left_end = left.iter().position(|&byte| byte == 0).unwrap_or(left.len());
     let right_end = right.iter().position(|&byte| byte == 0).unwrap_or(right.len());
+    let l = &left[..left_end];
+    let r = &right[..right_end];
     let terminated = left_end < left.len() || right_end < right.len();
+    // 一侧为合法非 ASCII UTF-8（本地化译文）、另一侧为原生 Shift-JIS（非合法 UTF-8，
+    // 如脚本拼接全角空格 0x81 0x40）时，将原生 Shift-JIS 侧解码为 UTF-8 后拼接，
+    // 避免产生混合字节流；两侧均为 Shift-JIS 或同编码时原样字节拼接。
+    let l_utf8 = !l.is_ascii() && std::str::from_utf8(l).is_ok();
+    let r_utf8 = !r.is_ascii() && std::str::from_utf8(r).is_ok();
     let mut result = Vec::with_capacity(left_end + right_end + usize::from(terminated));
-    result.extend_from_slice(&left[..left_end]);
-    result.extend_from_slice(&right[..right_end]);
+    if l_utf8 && std::str::from_utf8(r).is_err() {
+        let (decoded_r, _, _) = encoding_rs::SHIFT_JIS.decode(r);
+        result.extend_from_slice(l);
+        result.extend_from_slice(decoded_r.as_bytes());
+    } else if r_utf8 && std::str::from_utf8(l).is_err() {
+        let (decoded_l, _, _) = encoding_rs::SHIFT_JIS.decode(l);
+        result.extend_from_slice(decoded_l.as_bytes());
+        result.extend_from_slice(r);
+    } else {
+        result.extend_from_slice(l);
+        result.extend_from_slice(r);
+    }
     if terminated {
         result.push(0);
     }
@@ -138,5 +155,27 @@ mod tests {
         let kanji = Value::string(sjis("あ"));
         assert!(values_compare(&kana, &kanji, StringCase::Cp932) < 0);
         assert!(values_compare(&kana, &kanji, StringCase::LatinFullwidth) > 0);
+    }
+
+    #[test]
+    fn c_string_concat_normalizes_utf8_with_cp932_and_preserves_pure_sjis() {
+        // UTF-8 译文 + 原生 Shift-JIS 全角空格（0x81 0x40）应统一为纯 UTF-8
+        let name = "甲乙\0".as_bytes();
+        let pad = &[0x81, 0x40, 0x00];
+        let combined = c_string_concat(name, pad);
+        assert_eq!(combined, "甲乙\u{3000}\0".as_bytes());
+        // 再拼接 UTF-8 正文仍为纯 UTF-8
+        let desc = c_string_concat(&combined, "「测试语句」\0".as_bytes());
+        assert_eq!(desc, "甲乙\u{3000}「测试语句」\0".as_bytes());
+
+        // 反向：原生 Shift-JIS 前缀 + UTF-8 译文
+        let rev = c_string_concat(&[0x81, 0x75, 0x00], "测试\0".as_bytes());
+        assert_eq!(rev, "「测试\0".as_bytes());
+
+        // 反例：含易与 UTF-8 多字节重叠字节（如 0xEA 0xA1 0x82）的纯 Shift-JIS 拼接必须原样保留
+        let sjis_left = &[0xEA, 0xA1, 0x82, 0xA0, 0x00]; // 遙あ (CP932)
+        let sjis_right = &[0x82, 0xA2, 0x00]; // い (CP932)
+        let pure_sjis = c_string_concat(sjis_left, sjis_right);
+        assert_eq!(pure_sjis, vec![0xEA, 0xA1, 0x82, 0xA0, 0x82, 0xA2, 0x00]);
     }
 }

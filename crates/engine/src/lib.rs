@@ -20,6 +20,8 @@ pub mod engine_controls;
 pub mod fontpatch;
 pub mod gpu;
 pub mod host;
+pub mod installed;
+pub mod overlay;
 pub mod patch;
 pub mod platform_services;
 pub mod profile;
@@ -43,5 +45,5 @@ pub use render_model::{
     RenderPage, RenderQuad,
 };
 pub use render_profile::{RenderProfileConfig, RenderProfileMode, RuntimeCpuTimings};
-pub use renderer::Renderer;
+pub use renderer::{present_viewport, Renderer};
 pub use vfs::Vfs;

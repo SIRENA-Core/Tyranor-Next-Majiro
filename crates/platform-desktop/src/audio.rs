@@ -104,6 +104,9 @@ impl AudioOutBackend for RodioAudioOut {
             }),
         )
     }
+    fn close_output(&self) {
+        self.inner.lock().unwrap().sink = None;
+    }
 }
 fn open_default_output() -> Result<(MixerDeviceSink, DeviceId), String> {
     let device = rodio::cpal::default_host()

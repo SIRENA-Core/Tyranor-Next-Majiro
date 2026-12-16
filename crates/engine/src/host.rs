@@ -311,6 +311,7 @@ pub struct EngineHost {
     sav_layout: SavLayout,
     controls: EngineControls,
     vfs: Arc<Vfs>,
+    installed_tables: crate::overlay::Tables,
     patch: Option<Arc<PatchBundle>>,
     ir_dir: Option<std::path::PathBuf>,
     ir_scripts: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
@@ -518,6 +519,7 @@ impl EngineHost {
             controls,
             vfs,
             patch,
+            installed_tables: Default::default(),
             ir_dir: None,
             ir_scripts: None,
             ir_text_overrides: HashMap::new(),
@@ -654,6 +656,15 @@ impl EngineHost {
     pub fn set_sav_layout(&mut self, layout: SavLayout) {
         self.sav_layout = layout;
         self.audio.set_sav_layout(layout);
+    }
+    pub fn suspend_audio(&mut self) {
+        self.audio.suspend_audio();
+    }
+    pub fn resume_audio(&mut self) {
+        self.audio.resume_audio(&self.vfs);
+    }
+    pub fn stop_audio(&mut self) {
+        self.audio.stop_all();
     }
     pub fn set_save_store(&mut self, store: Arc<dyn SaveStore>) {
         self.storage = store;
@@ -2251,6 +2262,12 @@ impl EngineHost {
                 return Some(
                     self.finish_ir_resolve(name, ir_start, loaded, translations),
                 );
+            }
+        }
+        if let Some(overlay) = &self.vfs.overlay {
+            let filename = native_script_filename(name);
+            if let Some(mjo) = overlay.script(&filename, &mut self.installed_tables) {
+                return Some(script_source::loaded_script(filename, mjo));
             }
         }
         MjoSource {

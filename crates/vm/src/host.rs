@@ -1423,6 +1423,10 @@ pub trait Host {
         0
     }
     fn bgm_aux_wait_one_tick(&mut self) {}
+    /// 只有脚本名、原始字节码 CRC 和指令起点同时匹配才提供替换。
+    fn script_operand(&self, _name: &[u8], _crc: u32, _ip: usize) -> Option<&ScriptOperand> {
+        None
+    }
     fn load_script(&mut self, _name: &str) -> Option<LoadedScript> {
         eprintln!("[SCRIPT] load {:?} — not wired in this host", _name);
         None
@@ -1867,3 +1871,11 @@ fn parse_trace_virtual_key(name: &str) -> Option<u8> {
     }
 }
 
+
+#[derive(Debug, PartialEq)]
+pub enum ScriptOperand {
+    Push(String),
+    Text(Vec<String>),
+    /// 缩行时跳过 text、proc 和 ctrl(n)，仍执行后面的行标。
+    OmitLine,
+}

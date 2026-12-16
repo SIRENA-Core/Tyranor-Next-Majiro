@@ -11,7 +11,7 @@
 
 玩家可只看[安装与启动](#安装与启动)到[常见问题](#常见问题)。协作者与开发者请先读[仓库规范](AGENTS.md)、[TYN 集成说明](docs/tyn-integration.md)和[本地构建与检查](docs/build.md)。
 
-> **验证状态**：Android 宿主为初次改造，尚未在真机或模拟器上逐作实测，当前仅有编译、Rust 单元测试与 JVM 契约测试层面的检查。原 ReMajiro 的验证记录属桌面（Windows 原生）与 WASM 浏览器端，不计入 Android 宿主实测。详见[已验证与未验证作品](#已验证与未验证作品)。
+> **验证状态**：Android 宿主已在 Android 15（`x86_64` MuMu 模拟器，含手机与平板布局）经手动 `adb` 拉起实测《水仙十周年纪念版》（Steam 版，日文原版数据及风铃汉化组 ver1.0 现成汉化）全部五部作品；`arm64-v8a` 真机、TYN 主 App 扫描拉起、`patch.toml` 补丁目录与原 ReMajiro 列出的三款桌面旧作尚未在 Android 宿主上实测。原 ReMajiro 的验证记录属桌面（Windows 原生）与 WASM 浏览器端，不计入 Android 宿主实测。详见[已验证与未验证作品](#已验证与未验证作品)。
 
 ## 安装与启动
 
@@ -26,27 +26,31 @@
 
 - 入口脚本为 `start.mjo`（散文件或归档内）的 `$init@GLOBAL`，随后进入 `$main@GLOBAL`；启动时预加载 `pic` 与 `yazlib`。
 - 保留游戏原有目录结构与归档分卷，不必解包 `.arc`。
-- 汉化或其他补丁以一级子目录形式提供，子目录内须含 `patch.toml`（多个候选取按名称排序第一个）；支持原 ReMajiro 的 IRv1 / IRv2 翻译、高分图、字体与 FONTCHANGER `hook.ini` 等补丁能力，是否挂载由 `gameLanguage` 决定，见[中文支持与补丁](#中文支持与补丁)。
+- 已经装好汉化的游戏请保留原目录结构，包括汉化程序和原有归档。支持范围见[中文支持与补丁](#中文支持与补丁)。
 - 游戏可自带字体；需要时宿主使用内置 Noto Sans SC Regular（SIL OFL 1.1）显示中文。
 - 宿主仅静态读取归档与补丁数据，不会执行 Windows 可执行程序或加载 DLL。
 
 ### 触控与外接键盘
 
-- **触摸**：作为指针（鼠标）输入，点按与拖动映射到引擎指针。
-- **返回键**：映射为鼠标右键（打开游戏内菜单或取消）。
+- **触摸**：作为指针（鼠标）输入，等比居中视口内自动映射逻辑坐标；点击按钮时先发送悬停并在脚本热区就绪后触发左键按下，实现单击生效，同时保留快速轻点与设置页滑块拖动。
+- **返回键**：Android 返回键 / 菜单键映射为鼠标右键（在剧情中按游戏脚本约定隐藏文字或呼出右键菜单）。
 - **外接键盘**：硬件键盘按键透传给引擎。
 
 当前没有屏上快捷栏（`quickBar` 无对应实现），输入与对话框为最小实现，见[已知限制](docs/tyn-integration.md#已知限制)。
 
 ## 中文支持与补丁
 
-游戏语言默认为 **自动**（`auto`）。TYN 界面语言（`LOCALE`）只影响宿主提示弹窗（中文 / 日文 / 英文），不改变游戏文本语言。`gameLanguage` 决定是否挂载补丁目录（游戏目录一级子目录中按名称排序第一个含 `patch.toml` 的目录）：
+将已经装好汉化的 Majiro 游戏文件夹原样复制到手机。保留同目录的原版和汉化 EXE，不需要自行解包、转换或创建 `patch.toml`。宿主只读其中的数据，不会执行 Windows 程序或加载 DLL。
+
+目前支持一种 Enigma Virtual Box 封装的汉化机制。宿主验证虚拟目录、脚本钩子特征和配套的 MJO 与 TXT，按需读取内嵌更新卷。单独出现 EXE 或中文文件名不足以识别。其他封装、加密或压缩数据、仅靠 GBK 改码的版本未验证。详见[现成汉化兼容说明](docs/installed-localization.md)。
+
+游戏语言默认自动选择。TYN 的提示语言 `LOCALE` 与游戏语言独立。
 
 | 取值 | 行为 |
 | --- | --- |
-| `auto`（缺省或无效） | 找到补丁目录并成功加载则挂载；加载失败或没有补丁时回退原版并记日志 |
+| `auto`（缺省或无效） | 先尝试一级子目录中按名称排序的第一个 `patch.toml` 补丁，再按文件名顺序尝试可识别的现成汉化，都不可用则记录原因并回退原版 |
 | `ja` | 忽略补丁，使用原版数据 |
-| `zh-CN` | 必须存在可加载的补丁目录，否则启动报错并提示缺少可用的中文补丁目录（`patch.toml`） |
+| `zh-CN` | 同样优先使用可加载的 `patch.toml`，两类中文来源都不可用时弹窗提示并停止启动 |
 
 - **补丁能力**：沿用原 ReMajiro 的补丁格式——IRv1（在原始脚本上以注解叠加翻译，保持存档兼容）、IRv2（结构化改写脚本并自动重定位地址，实验性）、高分图（任意整数倍 2x、3x…）、字体补丁与 FONTCHANGER `hook.ini`。补丁只读加载，不改写游戏目录。
 - **字体**：游戏自带字体优先；需要时使用宿主内置的 Noto Sans SC Regular（SIL OFL 1.1，见 [`docs/third-party.md`](docs/third-party.md#内置字体)）。
@@ -58,12 +62,13 @@
 - 宿主只读游戏目录；普通存档、系统进度（`majiro_system.mss`）、已读标记（`majiro_readmark.mss`）与设置全部保存在宿主私有目录 `filesDir/games/<GAME_KEY>/userdata/` 下，复制游戏文件不会带走存档。
 - `GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])`（24 字符）。自动模式下 `profile` 为 `mjo-` + 12 位 hex，由目录顶层 `.arc` 文件（小写文件名升序，`name_lower + "\0" + 十进制大小 + "\n"` 拼接；无 `.arc` 时用 `start.mjo`）的 SHA-256 前 6 字节生成，指纹只随目录数据变化；但 `GAME_KEY` 仍包含规范路径，移动或重命名游戏目录会切到新存档目录，宿主不迁移。
 - **清除宿主数据或卸载宿主会删除全部存档与设置**，升级请直接覆盖安装，勿先卸载。移回原路径可找回旧存档。
+- 仅增减汉化 EXE 不改变存档目录。切换语言后，存档标题和已保存的历史可能保留原语言。不同版本的脚本若有改动，请保留原档，不保证跨版本兼容。
 - 进后台时宿主会落盘一次系统进度。
 - 引擎保留原 ReMajiro 的存档互通能力（桌面 / WASM 端既有能力）；Android 宿主尚未逐作验证导入 PC 原版存档。
 
 ## 已验证与未验证作品
 
-可识别、可启动与已适配是不同结论。下表三款作品在原 ReMajiro 中列为 Tested Games，其记录来自 **Windows 原生桌面与 WASM 浏览器端**，不计入 Android 宿主实测；本仓库没有逐作详细验收记录。Android 宿主尚未在真机或模拟器上逐作实测。
+可识别、可启动与已适配是不同结论。下表前三款作品在原 ReMajiro 中列为 Tested Games，其记录来自 **Windows 原生桌面与 WASM 浏览器端**，不计入 Android 宿主实测；后五款为在 Android 15（`x86_64` MuMu 模拟器）上经手动 `adb` 拉起实测的 Steam 版记录（含日文原版数据及原样放入的风铃汉化组 ver1.0 现成汉化）。
 
 支持等级（严格区分**宿主实测**与原项目记录）：
 
@@ -77,8 +82,13 @@
 | 『終わる世界とバースデイ』 / Owaru Sekai to Birthday | `owarusekai` | 列为 Tested Games；Windows 原生与 WASM 浏览器端有运行记录（原项目口径） | **未验证（待实测）** | Android 未上机；无逐作验收记录、未通关 |
 | 『ルリのかさね ～いもうと物語り～』 / Ruri no Kasane: Imouto Monogatari | `ruri` | 同上 | **未验证（待实测）** | 同上 |
 | 『終わる世界と双子座のパラダイス』 / Owaru Sekai to Futagoza no Paradise | `paradise`（FD） | 同上 | **未验证（待实测）** | 同上 |
+| 水仙：姬子的终章 / Narcissu: Himeko's Epilogue / ナルキッソス ヒメコのエピローグ（Steam 版，日文原版数据 / 风铃汉化组 ver1.0） | 自动（`ruri` 基线，`800×600`） | 无 | **部分** | MuMu `x86_64`（Android 15）手动 `adb` 拉起，实测原版与现成汉化（`auto`/`ja`/`zh-CN`）：手机与平板中文居中显示、正文/历史/菜单/设定汉化图/存档提示与确认框中文、音频活动音轨与前后台暂停恢复、日→中与中→日双向存档互通与本地时区时间、设置滑块拖动；存读档背景图（顶部说明、返回按钮等）原汉化未提供替换图；未测 `arm64-v8a` 真机、TYN 扫描、`patch.toml` 补丁、导入 PC 存档与通关 |
+| 水仙：小小鸢尾花 / Narcissu: A Little Iris / ナルキッソス 小さなイリス（Steam 版，日文原版数据 / 风铃汉化组 ver1.0） | 自动（`ruri` 基线，`800×600`） | 无 | **部分** | MuMu `x86_64`（Android 15）手动 `adb` 拉起，实测原版与现成汉化：标题居中、音频活动音轨、单击经章节菜单进中文正文、右键菜单、历史记录、设定汉化图与存档界面；未测实际写读档、`arm64-v8a` 真机、TYN 扫描、`patch.toml` 补丁与通关 |
+| 水仙 1st & 2nd / Narcissu 1st & 2nd / ナルキッソス 1st & 2nd（Steam 版，日文原版数据 / 风铃汉化组 ver1.0） | 自动（`ruri` 基线，`800×600`） | 无 | **部分** | MuMu `x86_64`（Android 15）手动 `adb` 拉起，实测原版与现成汉化：标题居中、音频活动音轨、单击进 `Narcissu 1st` 中文正文、右键菜单汉化图与设置子菜单；开头未触发 `movie.arc` 影片（宿主无影片解码）；未测存读档、`arm64-v8a` 真机、TYN 扫描、`patch.toml` 补丁与通关 |
+| 水仙：堇 / Narcissu: Sumire / ナルキッソス -スミレ-（Steam 版，日文原版数据 / 风铃汉化组 ver1.0） | 自动（`ruri` 基线，`800×600`） | 无 | **部分** | MuMu `x86_64`（Android 15）手动 `adb` 拉起，实测原版与现成汉化：`update.arc` 优先读 `.env`、标题居中、音频活动音轨、中文正文/历史/菜单/设定汉化图与存档界面；未测实际写读档、`arm64-v8a` 真机、TYN 扫描、`patch.toml` 补丁与通关 |
+| 水仙 Zero / Narcissu: Zero / ナルキッソス 0 -ZERO-（Steam 版，日文原版数据 / 风铃汉化组 ver1.0） | 自动（`ruri` 基线，`800×600`） | 无 | **部分** | MuMu `x86_64`（Android 15）手动 `adb` 拉起，实测原版与现成汉化：标题居中、音频活动音轨、中文正文/历史/菜单/设定汉化图与存档界面；内嵌卷中 5 个无译文脚本已查明为无引用的他作残留脚本（回退原版）；未测实际写读档、`arm64-v8a` 真机、TYN 扫描、`patch.toml` 补丁与通关 |
 
-三款作品的引擎档案判定见 [`docs/tyn-integration.md`](docs/tyn-integration.md#作品身份与存档)。未知作品依次按显式档案名、已有存档魔数、`.env` 分辨率与 ARC 卷命名启发式判定，默认 `owarusekai` 并记录警告；能否运行以实际启动结果为准。其余未列出的 Majiro 作品一律为 **未验证**。
+引擎档案判定与通用 `.env` 分辨率规则见 [`docs/tyn-integration.md`](docs/tyn-integration.md#作品身份与存档)。未知作品优先将 `.env` 中的有效分辨率作为逻辑画布尺寸并按原比例居中显示，行为代际与分辨率解耦（`1280×720` / `1024×576` 沿用既有规则，其余有效分辨率按 ARC 版本选择代际）；能否运行以实际启动结果为准。其余未列出的 Majiro 作品一律为 **未验证**。
 
 ## 常见问题
 
@@ -86,7 +96,7 @@
 | --- | --- |
 | 安装后桌面找不到图标 | 预期行为。宿主没有桌面启动入口（无 `MAIN` / `LAUNCHER`），须由 Tyranor Next（或调试时 `adb` 显式 Intent）启动。 |
 | 在 TYN 里扫不到游戏或无法拉起 | TYN 主 App 尚未内置 Majiro 识别与拉起（接入约定见 [`docs/tyn-integration.md`](docs/tyn-integration.md#tyn-扫描规则)，主 App 接入待实施）。接入前可用 `adb am start` 手动调试；确认目录在共享存储（非 `Android/data` / `Android/obb`）、已授予宿主「所有文件访问」权限、顶层有可读 `.arc` 或 `start.mjo`。 |
-| 切中文没生效，或强制中文报错 | `auto` 仅在找到含 `patch.toml` 的可加载补丁目录时挂载，否则回退原版并记日志；`zh-CN` 强制要求可加载补丁，缺失时启动报错；`ja` 忽略补丁。 |
+| 切中文没生效，或强制中文报错 | 请保留汉化 EXE 和原有归档。自动模式优先使用可加载的 `patch.toml`，其次使用受支持的现成汉化。强制中文时两者都不可用会报错。 |
 | 文字速度、快捷栏等设置不生效 | Majiro 宿主当前只让 `gameLanguage` 与 `bgmVolume` / `voiceVolume` / `seVolume` 生效（音量为宿主音频主音量）；其余字段按协议校验后只记录不应用，且没有屏上快捷栏。 |
 | 影片没有画面或被跳过 | Android 宿主不依赖 LibVLC，当前没有影片解码后端；影片按引擎既有行为记录日志后跳过。 |
 | 首次启动要求授予文件访问权限 | 宿主需要「所有文件访问」权限才能读取共享存储中的游戏目录，按提示授权后返回即可。 |
@@ -106,7 +116,7 @@
 | Intent Action | `com.tyranor.next.majiro.action.RUN` |
 | 标准协议版本 | `PROTOCOL_VERSION = 1`，`ENGINE = majiro`（标准前缀 `com.tyranor.next.extra.*`；旧前缀 `com.tyranor.next.majiro.extra.*` 仅用于手动调试） |
 | 游戏身份 | 自动 `mjo-<12 位 hex>` 或旧参数显式 `PROFILE`；`GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])` |
-| `SETTINGS_JSON` 概览 | JSON 对象：`gameLanguage`（`auto` / `ja` / `zh-CN`）决定是否挂载含 `patch.toml` 的补丁目录；`bgmVolume` / `voiceVolume` / `seVolume`（`0..100`）映射宿主音频主音量；其余协议字段校验后忽略，无快捷栏；除 `gameLanguage` 外缺省保留游戏内现值 |
+| `SETTINGS_JSON` 概览 | JSON 对象：`gameLanguage`（`auto` / `ja` / `zh-CN`）选择游戏数据来源；`bgmVolume` / `voiceVolume` / `seVolume`（`0..100`）映射宿主音频主音量；其余协议字段校验后忽略，无快捷栏；除 `gameLanguage` 外缺省保留游戏内现值 |
 | 存档沙盒 | 宿主私有 `filesDir/games/<GAME_KEY>/userdata/`，游戏目录只读 |
 
 ## 仓库边界与开发入口

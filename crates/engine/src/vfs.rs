@@ -19,6 +19,7 @@ const VOLUME_SUFFIXES: [&str; 13] = [
     "",
 ];
 pub struct Vfs {
+    pub overlay: Option<Box<crate::overlay::Overlay>>,
     asset_dirs: Vec<PathBuf>,
     file_index: HashMap<String, PathBuf>,
     mem_files: HashMap<String, Arc<Vec<u8>>>,
@@ -85,6 +86,7 @@ impl Vfs {
             }
         }
         Self {
+            overlay: None,
             asset_dirs,
             file_index,
             mem_files: HashMap::new(),
@@ -117,6 +119,7 @@ impl Vfs {
     }
     pub fn from_memory(entries: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
         let mut vfs = Self {
+            overlay: None,
             asset_dirs: Vec::new(),
             file_index: HashMap::new(),
             mem_files: HashMap::new(),
@@ -134,6 +137,7 @@ impl Vfs {
         files: Vec<(String, u64)>,
     ) -> Result<Self, String> {
         let mut vfs = Self {
+            overlay: None,
             asset_dirs: Vec::new(),
             file_index: HashMap::new(),
             mem_files: HashMap::new(),
@@ -200,6 +204,9 @@ impl Vfs {
         self
     }
     pub fn find(&self, name: &str) -> Option<Vec<u8>> {
+        if let Some(data) = self.overlay.as_ref().and_then(|o| o.resource(name)) {
+            return Some(data);
+        }
         if let Some(path) = self.find_path(name) {
             if let Ok(data) = std::fs::read(path) {
                 return Some(data);
@@ -256,6 +263,9 @@ impl Vfs {
         self.remote_files.get(bare).map(|file| file.path.clone())
     }
     pub fn exists(&self, name: &str) -> bool {
+        if self.overlay.as_ref().is_some_and(|o| o.exists(name)) {
+            return true;
+        }
         if self.find_path(name).is_some() {
             return true;
         }

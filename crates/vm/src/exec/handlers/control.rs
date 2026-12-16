@@ -81,6 +81,7 @@ impl crate::exec::Vm {
                 wait_present_epoch: None,
                 wait_fast_interrupt: false,
                 text_line_pending: false,
+                reflow: None,
             });
         let _ = caller_return_ip;
         Ok(())

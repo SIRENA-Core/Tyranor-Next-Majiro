@@ -239,7 +239,14 @@ impl Vm {
             .split(|byte| *byte == 0)
             .next()
             .unwrap_or(description);
-        let len = description.len().min(self.save_description.len() - 1);
+        let max_len = self.save_description.len() - 1;
+        let mut len = 0usize;
+        for unit in crate::strings::char_units(description) {
+            if len + unit.len() > max_len {
+                break;
+            }
+            len += unit.len();
+        }
         self.save_description[..len].copy_from_slice(&description[..len]);
     }
     pub(crate) fn snapshot_system_file(&self) -> MssFile {
@@ -481,6 +488,7 @@ impl Vm {
                     wait_present_epoch: None,
                     wait_fast_interrupt: false,
                     text_line_pending: false,
+                    reflow: None,
                 });
         }
         let saved_top = save
@@ -914,6 +922,66 @@ mod tests {
             globals: Vec::new(),
             thread_globals: Vec::new(),
             locals: Vec::new(),
+        }
+    }
+    #[test]
+    fn original_save_resumes_with_either_language_and_reflows_at_original_offsets() {
+        use crate::host::ScriptOperand;
+        struct Translation {
+            operands: Vec<(usize, ScriptOperand)>,
+            lines: Vec<Vec<u8>>,
+            controls: Vec<crate::text::ControlCodeKind>,
+            marks: Vec<u16>,
+        }
+        impl Host for Translation {
+            fn script_operand(&self, _: &[u8], _: u32, ip: usize) -> Option<&ScriptOperand> {
+                self.operands.iter().find(|(key,_)| *key == ip).map(|(_,v)| v)
+            }
+            fn text_line(&mut self, _: &crate::TextSite, bytes: &[u8]) {
+                self.lines.push(bytes.to_vec());
+            }
+            fn text_control(&mut self, c: &crate::text::ControlCode) {
+                self.controls.push(c.kind);
+            }
+            fn sys_skip_logic(&mut self, flag: u16) { self.marks.push(flag); }
+        }
+        let code = vec![
+            0x2b,8, 1,8,2,0,b'a',0, 0x40,8,2,0,b'b',0, 0x41,8,
+            0x42,8,2,0,b'n',0, 0x3a,8,1,0, 0x40,8,2,0,b'c',0, 0x41,8,
+            0x42,8,2,0,b'w',0, 0x2b,8,
+        ];
+        let save = minimal_save(name_array(b"test.mjo"), 2, [0;5]);
+        for mode in [0, 1, 2, 0] {
+            let mut vm = Vm::new();
+            vm.load_script_with_entries_named_readmarks(
+                code.clone(), Vec::new(), Some(b"test.mjo".to_vec()), 2,
+            );
+            let mut host = Translation {
+                operands: vec![], lines: vec![], controls: vec![], marks: vec![],
+            };
+            if mode != 0 {
+                host.operands.push((2, ScriptOperand::Push("測".into())));
+                host.operands.push((8, if mode == 1 { ScriptOperand::OmitLine }
+                    else { ScriptOperand::Text(vec!["x".into()]) }));
+                host.operands.push((26, ScriptOperand::Text(if mode == 1 {
+                    vec!["z".into()]
+                } else { vec!["y".into(),"z".into()] })));
+            }
+            vm.restore_save(save.clone(), &mut host).unwrap();
+            vm.step(&mut host).unwrap();
+            let top = vm.stack.peek().unwrap().as_str_bytes().unwrap();
+            assert_eq!(crate::strings::cstr(top), if mode == 0 { "a" } else { "測" }.as_bytes());
+            for _ in 0..30 {
+                if vm.current_ip() == Some(40) { break; }
+                vm.step(&mut host).unwrap();
+            }
+            assert_eq!(vm.current_ip(),Some(40));
+            assert_eq!(vm.script_code(0),code);
+            let expected = match mode {0=>"bc",1=>"z",_=>"xyz"};
+            assert_eq!(host.lines.concat(),expected.as_bytes());
+            assert_eq!(host.marks,[1]);
+            assert_eq!(host.controls.len(),expected.len());
+            assert_eq!(host.controls.last(),Some(&crate::text::ControlCodeKind::Wait));
         }
     }
     #[test]

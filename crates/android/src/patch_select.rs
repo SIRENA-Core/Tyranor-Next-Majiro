@@ -15,40 +15,75 @@ pub fn find_patch_dir(root: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-/// 按宿主语言选择补丁：Ja 始终用原版数据；Auto 优先补丁、失败回退原版；
-/// ZhCn 必须找到并成功加载中文补丁。
-pub fn select_patch(
+macro_rules! warn {
+    ($($arg:tt)*) => {{
+        #[cfg(target_os = "android")]
+        log::warn!($($arg)*);
+        #[cfg(not(target_os = "android"))]
+        std::eprintln!($($arg)*);
+    }};
+}
+
+pub enum Source<T> {
+    Original,
+    Patch(PatchBundle),
+    Installed(T),
+}
+
+pub fn select(
     root: &Path,
     language: GameLanguage,
-) -> Result<Option<PatchBundle>, String> {
-    match language {
-        GameLanguage::Ja => Ok(None),
-        GameLanguage::Auto => {
-            let Some(dir) = find_patch_dir(root) else {
-                return Ok(None);
-            };
-            match PatchBundle::load(&dir) {
-                Ok(bundle) => Ok(Some(bundle)),
-                Err(error) => {
-                    eprintln!(
-                        "[PATCH] failed to load {}: {error}; falling back to original data",
-                        dir.display()
-                    );
-                    Ok(None)
+) -> Result<Source<engine::overlay::Overlay>, String> {
+    choose(root, language, || {
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(root).ok()?.flatten() {
+            if entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                if let Ok(name) = entry.file_name().into_string() {
+                    if name.to_ascii_lowercase().ends_with(".exe") {
+                        candidates.push(name);
+                    }
                 }
             }
         }
-        GameLanguage::ZhCn => {
-            let dir = find_patch_dir(root).ok_or_else(|| {
-                "缺少可用的中文补丁目录（patch.toml）".to_string()
-            })?;
-            PatchBundle::load(&dir)
-                .map(Some)
-                .map_err(|error| {
-                    format!("缺少可用的中文补丁目录（patch.toml）：{error}")
-                })
+        candidates.sort();
+        for name in candidates {
+            let result = fs::File::open(root.join(&name))
+                .map_err(|e| e.to_string())
+                .and_then(engine::installed::detect)
+                .and_then(engine::overlay::Overlay::new);
+            match result {
+                Ok(overlay) => return Some(overlay),
+                Err(e) => warn!("[PATCH] 跳过 {name}: {e}"),
+            }
+        }
+        None
+    })
+}
+
+fn choose<T>(
+    root: &Path,
+    language: GameLanguage,
+    installed: impl FnOnce() -> Option<T>,
+) -> Result<Source<T>, String> {
+    if language == GameLanguage::Ja {
+        return Ok(Source::Original);
+    }
+    if let Some(dir) = find_patch_dir(root) {
+        match PatchBundle::load(&dir) {
+            Ok(patch) => return Ok(Source::Patch(patch)),
+            Err(e) => warn!("[PATCH] 无法加载 {}: {e}", dir.display()),
         }
     }
+    if let Some(overlay) = installed() {
+        return Ok(Source::Installed(overlay));
+    }
+    if language == GameLanguage::ZhCn {
+        return Err(
+            "没有可用的中文补丁。请检查游戏目录中的现成汉化文件或含 patch.toml 的补丁目录。".into(),
+        );
+    }
+    warn!("[PATCH] 未发现可用汉化，使用原版");
+    Ok(Source::Original)
 }
 
 #[cfg(test)]
@@ -88,43 +123,35 @@ mod tests {
     }
 
     #[test]
-    fn without_patch_dir_only_ja_and_auto_succeed_with_no_patch() {
-        let root = TempDir::new("none");
-        assert!(select_patch(root.path(), GameLanguage::Ja).unwrap().is_none());
-        assert!(select_patch(root.path(), GameLanguage::Auto).unwrap().is_none());
-        let error = select_patch(root.path(), GameLanguage::ZhCn)
-            .err()
-            .expect("zh-CN without patch must fail");
-        assert!(error.contains("缺少可用的中文补丁目录（patch.toml）"), "{error}");
-    }
-
-    #[test]
-    fn valid_patch_dir_is_selected_for_auto_and_zh_cn_but_not_ja() {
-        let root = TempDir::new("valid");
-        write_patch(&root.path().join("patch"), "format = 1\nid = \"zh\"\n");
-        assert!(select_patch(root.path(), GameLanguage::Ja).unwrap().is_none());
-        let auto = select_patch(root.path(), GameLanguage::Auto)
-            .unwrap()
-            .expect("auto loads available patch");
-        assert_eq!(auto.id(), "zh");
-        assert_eq!(auto.locale(), None);
-        assert_eq!(auto.ir_script_count(), 0);
-        let zh = select_patch(root.path(), GameLanguage::ZhCn)
-            .unwrap()
-            .expect("zh-CN requires patch");
-        assert_eq!(zh.id(), "zh");
-    }
-
-    #[test]
-    fn broken_patch_falls_back_for_auto_and_fails_for_zh_cn() {
-        let root = TempDir::new("broken");
-        write_patch(&root.path().join("patch"), "format = 2\n");
-        assert!(select_patch(root.path(), GameLanguage::Auto).unwrap().is_none());
-        let error = select_patch(root.path(), GameLanguage::ZhCn)
-            .err()
-            .expect("zh-CN with broken patch must fail");
-        assert!(error.contains("缺少可用的中文补丁目录（patch.toml）"), "{error}");
-        assert!(select_patch(root.path(), GameLanguage::Ja).unwrap().is_none());
+    fn language_matrix_and_precedence() {
+        use GameLanguage::*;
+        let root = TempDir::new("languages");
+        let path = root.path();
+        for damaged in [false, true] {
+            if damaged {
+                fs::write(path.join("damaged.exe"), b"MZ").unwrap();
+                write_patch(&path.join("patch"), "format = 2");
+            }
+            assert!(matches!(select(path, Ja), Ok(Source::Original)));
+            assert!(matches!(select(path, Auto), Ok(Source::Original)));
+            let error = select(path, ZhCn).err().unwrap();
+            assert!(error.contains("现成汉化") && error.contains("patch.toml"));
+            assert!(matches!(choose(path, Ja, || Some(1)), Ok(Source::Original)));
+            for language in [Auto, ZhCn] {
+                assert!(matches!(
+                    choose(path, language, || Some(1)),
+                    Ok(Source::Installed(1))
+                ));
+            }
+        }
+        write_patch(&path.join("patch"), "format = 1\nid = \"zh\"\n");
+        for language in [Auto, ZhCn] {
+            assert!(matches!(
+                choose::<()>(path, language, || panic!()),
+                Ok(Source::Patch(_))
+            ));
+        }
+        assert!(matches!(select(path, Ja), Ok(Source::Original)));
     }
 
     #[test]
@@ -137,7 +164,10 @@ mod tests {
             "format = 1\nid = \"inner\"\n",
         );
         fs::create_dir_all(root.path().join("fake").join("patch.toml")).unwrap();
-        assert_eq!(find_patch_dir(root.path()), Some(root.path().join("a_patch")));
+        assert_eq!(
+            find_patch_dir(root.path()),
+            Some(root.path().join("a_patch"))
+        );
 
         let empty = TempDir::new("empty");
         assert_eq!(find_patch_dir(empty.path()), None);

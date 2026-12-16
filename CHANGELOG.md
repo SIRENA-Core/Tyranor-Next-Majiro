@@ -1,5 +1,11 @@
 # 变更记录
 
+## 未发布
+
+- 兼容一种通过 Enigma Virtual Box 封装、由配套 MJO 和 TXT 提供翻译的现成汉化。可将已装好汉化的目录原样放入手机，宿主静态读取资源和文本，无需转换或执行 Windows 程序。
+- 自动和强制中文优先使用可加载的 `patch.toml`。两种来源均不可用时，自动模式退回原版，强制中文提示错误。日文模式忽略两类补丁。
+- 保留原有脚本指令偏移和存档格式，支持译文重新分行；规范化不带 `.mjo` 后缀的脚本查表，并在字符串拼接层统一 UTF-8 译文与原生 Shift-JIS 字节避免历史记录和存档标题乱码。Android 存档时间使用设备本地时区，游戏确认框允许玩家选择。
+
 ## 0.1.0（versionCode 3）
 
 首个发布版本：给 Tyranor Next 用的 Majiro 引擎外置宿主 APK。宿主没有桌面入口，只接受 TYN（或调试时 `adb`）按显式 Intent 拉起；游戏目录只读，存档写在宿主私有目录。引擎基于原 ReMajiro（luoyily/ReMajiro）分叉，由 SIRENA-Core 独立维护，保留 AGPL-3.0。
@@ -12,6 +18,10 @@
 - `SETTINGS_JSON`：`gameLanguage` 决定是否挂载补丁目录（游戏目录一级子目录中按名称排序第一个含 `patch.toml` 的目录）；`bgmVolume` / `voiceVolume` / `seVolume` 映射为宿主音频主音量（0..100 对应引擎 0..1000），在引擎启动时应用；`textSpeed` / `readTextSpeed` / `autoSpeed` / `stopVoiceOnAdvance` / `screenEffects` / `spriteAnimation` / `quickBar` 按协议校验后仅记录不应用（当前无对应宿主级引擎字段），无快捷栏实现。
 - 后台重启动：记录上次启动参数（目录、档案、旧键语言与设置原文）；游戏进程存活且参数相同则回到原会话，参数变化则结束 `:game` 进程后按新参数重启，进程已被回收则重新启动；进后台时落盘一次系统进度。
 - 宿主提示弹窗按 `LOCALE` 显示中文、日文或英文。
+- 音频与生命周期：Android 原生入口安装 `platform-desktop`（rodio/cpal AAudio）音频后端，支持 BGM、语音与音效输出以及 `bgmVolume` / `voiceVolume` / `seVolume` 主音量；切后台暂停音频并释放输出流，回前台重建输出流并恢复播放，退出时彻底释放。
+- 通用 `.env` 分辨率与居中显示：档案判定解耦 `.env` 有效画布分辨率与行为代际，按优先卷顺序读取 `.env`（如 `update.arc` 优先于 `fastdata.arc`），支持 `800×600` 等非 16:9 作品在手机/平板 Surface 内按原比例居中显示（黑边填充）并同步映射触摸坐标；原有 `1280×720` / `1024×576` 判定与已有存档布局保持兼容。
+- 触摸、返回键与报错弹窗：在 `winit` 键盘输入层映射 Android 返回键/菜单键为鼠标右键单次触发（保留 Java JNI 兜底与 150ms 去重）；触摸点击自动衔接热区悬停就绪后再发左键按下，修复按钮需点两次且保留快速轻点与滑块拖动；启动失败（如 `zh-CN` 缺少 `patch.toml`）弹出 Java 错误对话框后等待 `MainEvent::Destroy`，避免弹窗闪退。
+- 文本与存档修复：修复 `transform_inline_bytes` 按原始字节替换 `0x7C` 导致 Shift-JIS 双字节尾字节（如 `0x81 0x7C` `－`）被破坏为缺字方块的问题；补充非 Windows/Web 平台存档时间戳默认 UTC `YY/MM/DD HH:MM:SS` 回退，修复 Android 读档界面误判存档槽为空的问题。
 - 新增 Android 宿主工程（`android/`）与原生库（`crates/android/`，包 `majiro-android`，`libmajiro.so`，ABI `arm64-v8a` / `x86_64`）、双 ABI 构建脚本、内置 Noto Sans SC Regular 字体（SIL OFL 1.1）、JVM 契约测试（身份推导与启动请求解析）及 CI 构建与手动发布工作流。
 
 ### 引擎能力基线（源自原 ReMajiro）
@@ -19,14 +29,14 @@
 - 格式：Majiro ARC V1 / V2 / V3（含分卷）、MJO 脚本、RCT / RC8 图像、原版 SAV / MSS / readmark 存档读写。
 - 虚拟机：Majiro RPG 引擎脚本 VM（外层与内层指令、IR 加载、调度与存档状态）。
 - 补丁：IRv1（在原始脚本上以注解叠加翻译，保持存档兼容）与 IRv2（结构化改写脚本并自动重定位地址，实验性）、高分图补丁（任意整数倍缩放）、字体补丁与 FONTCHANGER `hook.ini`。
-- 行为档案：`owarusekai` / `ruri` / `paradise` 三款已知档案；Android 宿主对未知目录依次按已有存档魔数、`.env` 分辨率与 ARC 卷命名启发式判定，默认 `owarusekai` 并记录警告。
+- 行为档案：`owarusekai` / `ruri` / `paradise` 三款已知行为基线；Android 宿主对未知目录按已有存档魔数、`.env` 有效分辨率与 ARC 版本解耦判定，默认回退 `ruri`（ARC v3）或 `owarusekai` 并记录日志。
 - 桌面（Windows 原生，winit + wgpu）与 WASM 浏览器端保留原 ReMajiro 能力与既有验证记录；原 ReMajiro 验证作品三款：《終わる世界とバースデイ》《ルリのかさね ～いもうと物語り～》《終わる世界と双子座のパラダイス》。
 
 ### 已知限制与未验证
 
-- Android 宿主为初次改造，尚未在真机或模拟器上逐作实测；当前仅完成编译、单元测试与 JVM 契约测试层面的验证，`arm64-v8a` 仅编译。
+- 当前设备实测覆盖 Android 15 `x86_64`（MuMu 模拟器，手机与平板布局）经手动 `adb` 拉起运行的《水仙十周年纪念版》五部 Steam 日文原版作品；`arm64-v8a` 仅编译未在真机实测，原 ReMajiro 三款旧作在 Android 宿主上尚未实测。
 - 未接入影片解码后端（不依赖 LibVLC），影片缺失时按引擎既有行为记录日志或跳过。
-- 输入为最小实现（触摸映射指针、返回键映射鼠标右键、硬件键盘透传），无屏上快捷栏与对话框输入增强。
+- 输入为最小实现（触摸映射指针含单击热区衔接与拖动、返回键映射鼠标右键、硬件键盘透传），无屏上快捷栏与对话框输入增强。
 - TYN 主 App 尚无 Majiro 扫描识别器（主 App 接入待实施）；TYN 扫描识别与卡片拉起尚未验证。
 - `SETTINGS_JSON` 中仅 `gameLanguage` 与三项音量有实际效果；速度与开关字段只校验不应用；游戏内修改不回传 TYN。
-- 尚未逐作验证导入 PC 原版存档。
+- 中文补丁（`patch.toml`）挂载与导入 PC 原版存档尚未在设备上逐作实测。
