@@ -36,6 +36,8 @@ pub trait AudioOutBackend: Send + Sync {
         stream: Box<dyn PcmStream>,
         gain: f32,
     ) -> Result<Box<dyn AudioStream>, String>;
+    /// 关闭并释放底层音频输出设备（如 Android 退到后台或进程退出时）。
+    fn close_output(&self) {}
 }
 static AUDIO_OUT: OnceLock<Arc<dyn AudioOutBackend>> = OnceLock::new();
 pub fn install_audio_out(backend: Arc<dyn AudioOutBackend>) {

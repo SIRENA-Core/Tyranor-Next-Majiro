@@ -65,6 +65,7 @@ struct AudioNode {
     fade: Option<Fade>,
     base_sample_rate: u32,
     end_state_cleared: bool,
+    resume_state: Option<(Duration, bool)>,
 }
 impl Default for AudioNode {
     fn default() -> Self {
@@ -81,6 +82,7 @@ impl Default for AudioNode {
             fade: None,
             base_sample_rate: 0,
             end_state_cleared: false,
+            resume_state: None,
         }
     }
 }
@@ -101,6 +103,7 @@ impl AudioNode {
         self.assigned = false;
         self.fade = None;
         self.end_state_cleared = false;
+        self.resume_state = None;
     }
     fn set_volume(&mut self, volume: i32) {
         self.current_volume = volume;
@@ -189,6 +192,7 @@ pub struct AudioBackend {
     output_generation: u64,
     last_output_device_check: Instant,
     output_error_reported: bool,
+    suspended: bool,
     voice: Vec<AudioNode>,
     sound: Vec<AudioNode>,
     music: AudioNode,
@@ -230,6 +234,7 @@ impl AudioBackend {
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
             output_error_reported: false,
+            suspended: false,
             voice: (0..CHANNEL_COUNT).map(|_| AudioNode::default()).collect(),
             sound: (0..CHANNEL_COUNT).map(|_| AudioNode::default()).collect(),
             music: AudioNode::default(),
@@ -290,7 +295,8 @@ impl AudioBackend {
         self.detached.retain(|fade| !fade.tick(now));
     }
     pub(super) fn refresh_default_output(&mut self, vfs: &Vfs) {
-        if !self.output_open
+        if self.suspended
+            || !self.output_open
             || self.last_output_device_check.elapsed() < Duration::from_millis(500)
         {
             return;
@@ -377,6 +383,94 @@ impl AudioBackend {
             .as_ref().map(ToString::to_string), self.output_device_id.as_deref()
             .unwrap_or_default()
         );
+    }
+    /// 切到后台时停止所有活动音轨并释放底层输出设备，记录位置与暂停状态以便回前台恢复。
+    pub(super) fn suspend_audio(&mut self) {
+        if self.suspended {
+            return;
+        }
+        self.suspended = true;
+        for fade in self.detached.drain(..) {
+            fade.stream.stop();
+        }
+        for node in self
+            .voice
+            .iter_mut()
+            .chain(&mut self.sound)
+            .chain(std::iter::once(&mut self.music))
+            .chain(std::iter::once(&mut self.aux))
+            .chain(&mut self.anonymous)
+        {
+            if let Some(stream) = node.player.take() {
+                if node.assigned && !stream.is_drained() {
+                    node.resume_state = Some((stream.position(), stream.is_paused()));
+                }
+                stream.stop();
+            }
+        }
+        self.audio_out.close_output();
+        self.output_open = false;
+        self.output_device_id = None;
+        eprintln!("[AUDIO] suspended output and paused active streams");
+    }
+    /// 回到前台时按需重建输出设备并恢复挂起前仍在播放的音轨。
+    pub(super) fn resume_audio(&mut self, vfs: &Vfs) {
+        if !self.suspended {
+            return;
+        }
+        self.suspended = false;
+        let extensions = self.extensions;
+        let mut resumed = 0usize;
+        for node in self
+            .voice
+            .iter_mut()
+            .chain(&mut self.sound)
+            .chain(std::iter::once(&mut self.music))
+            .chain(std::iter::once(&mut self.aux))
+            .chain(&mut self.anonymous)
+        {
+            let Some((position, was_paused)) = node.resume_state.take() else {
+                continue;
+            };
+            if !node.assigned {
+                continue;
+            }
+            if reconnect_suspended_node(
+                &self.audio_out,
+                &mut self.output_open,
+                &mut self.output_device_id,
+                &mut self.output_generation,
+                &mut self.output_error_reported,
+                vfs,
+                &extensions,
+                node,
+                position,
+                was_paused,
+            ) {
+                resumed += 1;
+            }
+        }
+        eprintln!("[AUDIO] resumed audio output: restored {resumed} active streams");
+    }
+    /// 退出时停止全部音轨并关闭输出设备，避免后台残留发声。
+    pub(super) fn stop_all(&mut self) {
+        for node in self
+            .voice
+            .iter_mut()
+            .chain(&mut self.sound)
+            .chain(std::iter::once(&mut self.music))
+            .chain(std::iter::once(&mut self.aux))
+            .chain(&mut self.anonymous)
+        {
+            node.stop();
+        }
+        for fade in self.detached.drain(..) {
+            fade.stream.stop();
+        }
+        self.suspended = false;
+        self.output_open = false;
+        self.output_device_id = None;
+        self.audio_out.close_output();
     }
     pub(super) fn output_generation(&self) -> u64 {
         self.output_generation
@@ -1320,6 +1414,64 @@ fn reconnect_node(
     node.end_state_cleared = end_state_cleared;
 }
 #[allow(clippy::too_many_arguments)]
+fn reconnect_suspended_node(
+    audio_out: &Arc<dyn AudioOutBackend>,
+    output_open: &mut bool,
+    output_device_id: &mut Option<String>,
+    output_generation: &mut u64,
+    output_error_reported: &mut bool,
+    vfs: &Vfs,
+    extensions: &[&'static str; 2],
+    node: &mut AudioNode,
+    position: Duration,
+    paused: bool,
+) -> bool {
+    let primary = node.requested.clone();
+    let secondary = node.requested_secondary.clone();
+    let looped = node.looped;
+    let volume = node.current_volume;
+    let pan = node.pan.load(Ordering::Relaxed);
+    let fade = node.fade.take();
+    let end_state_cleared = node.end_state_cleared;
+    if !start_node(
+        audio_out,
+        output_open,
+        output_device_id,
+        output_generation,
+        output_error_reported,
+        vfs,
+        extensions,
+        node,
+        NodeStart {
+            primary_name: &primary,
+            secondary_name: &secondary,
+            looped,
+            volume,
+            pan,
+        },
+    ) {
+        return false;
+    }
+    if position != Duration::ZERO {
+        if let Some(stream) = node.player.as_ref() {
+            if let Err(error) = stream.seek(position) {
+                eprintln!(
+                    "[AUDIO] could not preserve position for {:?} after resume: {error}",
+                    String::from_utf8_lossy(&primary)
+                );
+            }
+        }
+    }
+    if paused {
+        if let Some(stream) = node.player.as_ref() {
+            stream.set_paused(true);
+        }
+    }
+    node.fade = fade;
+    node.end_state_cleared = end_state_cleared;
+    true
+}
+#[allow(clippy::too_many_arguments)]
 fn start_node(
     audio_out: &Arc<dyn AudioOutBackend>,
     output_open: &mut bool,
@@ -1649,6 +1801,127 @@ mod tests {
         untouched.restore_save_state(&vfs, &vec![0u8; 0x100]);
         assert_eq!(untouched.music_current_scale, 123);
         assert_eq!(untouched.music.requested, Vec::<u8>::new());
+    }
+    struct MockStream {
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+        paused: Arc<std::sync::atomic::AtomicBool>,
+        seeked: Arc<std::sync::Mutex<Option<Duration>>>,
+        position: Duration,
+    }
+    impl AudioStream for MockStream {
+        fn set_volume(&self, _gain: f32) {}
+        fn set_speed(&self, _ratio: f32) {}
+        fn set_pan(&self, _pan: i32) {}
+        fn set_paused(&self, paused: bool) {
+            self.paused.store(paused, Ordering::Relaxed);
+        }
+        fn stop(&self) {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        fn is_drained(&self) -> bool {
+            false
+        }
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::Relaxed)
+        }
+        fn position(&self) -> Duration {
+            self.position
+        }
+        fn seek(&self, position: Duration) -> Result<(), String> {
+            *self.seeked.lock().unwrap() = Some(position);
+            Ok(())
+        }
+    }
+    struct MockAudioOut {
+        opens: std::sync::atomic::AtomicUsize,
+        closes: std::sync::atomic::AtomicUsize,
+        plays: std::sync::Mutex<Vec<(Vec<u8>, f32, bool)>>,
+        last_seek: Arc<std::sync::Mutex<Option<Duration>>>,
+        last_stopped: Arc<std::sync::atomic::AtomicBool>,
+        last_paused: Arc<std::sync::atomic::AtomicBool>,
+        report_position: Duration,
+    }
+    impl MockAudioOut {
+        fn new(report_position: Duration) -> Self {
+            Self {
+                opens: std::sync::atomic::AtomicUsize::new(0),
+                closes: std::sync::atomic::AtomicUsize::new(0),
+                plays: std::sync::Mutex::new(Vec::new()),
+                last_seek: Arc::new(std::sync::Mutex::new(None)),
+                last_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                report_position,
+            }
+        }
+    }
+    impl AudioOutBackend for MockAudioOut {
+        fn default_device_id(&self) -> Option<String> {
+            Some("mock".to_string())
+        }
+        fn open_default_output(&self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn play_clip(&self, play: crate::audio_out::ClipPlay) -> Result<crate::audio_out::AttachedClip, String> {
+            self.plays.lock().unwrap().push((play.data, play.gain, play.looped));
+            self.last_stopped.store(false, Ordering::Relaxed);
+            self.last_paused.store(false, Ordering::Relaxed);
+            Ok(crate::audio_out::AttachedClip {
+                stream: Box::new(MockStream {
+                    stopped: Arc::clone(&self.last_stopped),
+                    paused: Arc::clone(&self.last_paused),
+                    seeked: Arc::clone(&self.last_seek),
+                    position: self.report_position,
+                }),
+                sample_rate: 44_100,
+            })
+        }
+        fn play_pcm(
+            &self,
+            _stream: Box<dyn crate::audio_out::PcmStream>,
+            _gain: f32,
+        ) -> Result<Box<dyn AudioStream>, String> {
+            Err("unused".into())
+        }
+        fn close_output(&self) {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[test]
+    fn suspend_resume_and_stop_all_manage_output_lifecycle() {
+        let vfs = Vfs::from_memory(vec![("bgm.ogg".to_string(), vec![1, 2, 3, 4])])
+            .expect("memory vfs");
+        let mock = Arc::new(MockAudioOut::new(Duration::from_millis(12_345)));
+        let mut audio = AudioBackend::new();
+        audio.audio_out = mock.clone();
+        audio.set_music_master(500);
+        audio.music_play(&vfs, b"bgm", &[], true);
+        assert_eq!(mock.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(mock.plays.lock().unwrap().len(), 1);
+        assert!((mock.plays.lock().unwrap()[0].1 - 0.5).abs() < 1e-6);
+
+        audio.suspend_audio();
+        assert!(audio.suspended);
+        assert!(!audio.output_open);
+        assert_eq!(mock.closes.load(Ordering::Relaxed), 1);
+        assert!(mock.last_stopped.load(Ordering::Relaxed));
+
+        audio.resume_audio(&vfs);
+        assert!(!audio.suspended);
+        assert!(audio.output_open);
+        assert_eq!(mock.opens.load(Ordering::Relaxed), 2);
+        assert_eq!(mock.plays.lock().unwrap().len(), 2);
+        assert_eq!(
+            *mock.last_seek.lock().unwrap(),
+            Some(Duration::from_millis(12_345))
+        );
+        assert!(!mock.last_paused.load(Ordering::Relaxed));
+
+        audio.stop_all();
+        assert!(!audio.output_open);
+        assert_eq!(mock.closes.load(Ordering::Relaxed), 2);
+        assert!(mock.last_stopped.load(Ordering::Relaxed));
+        assert_eq!(audio.music.status(), 0);
     }
 }
 
