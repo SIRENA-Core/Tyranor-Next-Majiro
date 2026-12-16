@@ -63,6 +63,12 @@ pub struct ScriptEntry {
     pub name_hash: u32,
     pub offset: u32,
 }
+/// 增行只在当前调用帧内重放原 proc；处理换行回调时允许嵌套脚本调用。
+pub(crate) struct Reflow {
+    render_ip: usize,
+    remaining: std::vec::IntoIter<String>,
+    after_newline: bool,
+}
 pub struct CallFrame {
     pub cursor: Cursor<'static>,
     pub script_idx: usize,
@@ -87,6 +93,7 @@ pub struct CallFrame {
     pub(crate) wait_present_epoch: Option<u64>,
     pub(crate) wait_fast_interrupt: bool,
     pub(crate) text_line_pending: bool,
+    pub(crate) reflow: Option<Reflow>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitDeadline {
@@ -459,6 +466,7 @@ fn install_context_finalizer(
             wait_present_epoch: None,
             wait_fast_interrupt: false,
             text_line_pending: false,
+            reflow: None,
         });
 }
 fn process_saved_context_phase(scripts: &[LoadedCode], ctx: &mut ExecContext) -> bool {
@@ -520,10 +528,20 @@ fn split_name_popup(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let bytes = bytes
         .get(..bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len()))
         .unwrap_or(bytes);
-    let index = bytes.windows(OPEN_QUOTE.len()).position(|window| window == OPEN_QUOTE)?;
+    let index = if let Ok(text) = std::str::from_utf8(bytes) {
+        text.find('「')?
+    } else {
+        bytes.windows(OPEN_QUOTE.len()).position(|window| window == OPEN_QUOTE)?
+    };
     (index != 0).then(|| (bytes[..index].to_vec(), bytes[index..].to_vec()))
 }
 fn inline_record_markers(bytes: &[u8]) -> InlineRecordMarkers {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return InlineRecordMarkers {
+            open: text.contains('「') || text.contains("」」"),
+            close: text.contains('」') || text.contains("「「"),
+        };
+    }
     const OPEN_QUOTE: [u8; 2] = [0x81, 0x75];
     const CLOSE_QUOTE: [u8; 2] = [0x81, 0x76];
     const OPEN_PAREN: [u8; 2] = [0x81, 0x69];
@@ -910,6 +928,7 @@ impl Vm {
                 wait_present_epoch: None,
                 wait_fast_interrupt: false,
                 text_line_pending: false,
+                reflow: None,
             });
         Ok(())
     }
@@ -1058,6 +1077,25 @@ impl Vm {
             Some(f) => f,
             None => return Ok(StepResult::Exited),
         };
+        if let Some(flow) = &mut frame.reflow {
+            if frame.cursor.ip == flow.render_ip + 2 {
+                if !flow.after_newline {
+                    flow.after_newline = true;
+                    self.exec_sys_0e(host, b"n\0")?;
+                    return Ok(StepResult::Continue);
+                }
+                flow.after_newline = false;
+                frame.cursor.ip = flow.render_ip;
+                if let Some(line) = flow.remaining.next() {
+                    self.text.append_render_line(line.as_bytes());
+                }
+                if flow.remaining.len() == 0 {
+                    frame.reflow = None;
+                }
+            } else if frame.cursor.ip != flow.render_ip {
+                frame.reflow = None;
+            }
+        }
         let start_ip = frame.cursor.ip;
         let script_idx = frame.script_idx;
         let context_id = self.active_function_id;
@@ -1066,6 +1104,14 @@ impl Vm {
             self.ip_trace.pop_front();
         }
         let opcode = frame.cursor.read_u16()?;
+        let replacement = if matches!(opcode, 0x801 | 0x840) {
+            let script = &self.scripts[script_idx];
+            script.name.as_deref().and_then(|name| {
+                host.script_operand(name, script.code_crc32, start_ip)
+            })
+        } else {
+            None
+        };
         let mut apply_branch4 = false;
         let result = match opcode {
             0x800 => {
@@ -1081,7 +1127,15 @@ impl Vm {
             0x801 => {
                 let len = frame.cursor.read_u16()? as usize;
                 let bytes = frame.cursor.read_bytes(len)?;
-                self.stack.push(Value::string(bytes.to_vec()));
+                let value = match replacement {
+                    Some(crate::host::ScriptOperand::Push(text)) => {
+                        let mut utf8 = text.as_bytes().to_vec();
+                        utf8.push(0);
+                        utf8
+                    }
+                    _ => bytes.to_vec(),
+                };
+                self.stack.push(Value::string(value));
                 Ok(StepResult::Continue)
             }
             0x82F => {
@@ -1370,7 +1424,27 @@ impl Vm {
             }
             0x840 => {
                 let stride = frame.cursor.read_u16()? as usize;
-                let source_bytes = frame.cursor.read_bytes(stride)?.to_vec();
+                let mut source_bytes = frame.cursor.read_bytes(stride)?.to_vec();
+                match replacement {
+                    Some(crate::host::ScriptOperand::OmitLine)
+                        if frame.cursor.code[frame.cursor.ip..].starts_with(
+                            &[0x41, 8, 0x42, 8, 2, 0, b'n', 0, 0x3a, 8],
+                        ) => {
+                            frame.cursor.ip += 8;
+                            return Ok(StepResult::Continue);
+                        }
+                    Some(crate::host::ScriptOperand::Text(lines)) if !lines.is_empty() => {
+                        source_bytes = lines[0].as_bytes().to_vec();
+                        if lines.len() > 1 && frame.cursor.code[frame.cursor.ip..].starts_with(&[0x41, 8]) {
+                            frame.reflow = Some(Reflow {
+                                render_ip: frame.cursor.ip,
+                                remaining: lines[1..].to_vec().into_iter(),
+                                after_newline: false,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
                 let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(&source_bytes);
                 crate::text_trace!(
                     "[VM] TEXT_LINE ctx=0x{context_id:08X} script={} ip=0x{start_ip:X} text={decoded:?}",
@@ -2261,6 +2335,7 @@ impl Vm {
                 wait_present_epoch: None,
                 wait_fast_interrupt: false,
                 text_line_pending: false,
+                reflow: None,
             });
         Ok(())
     }
