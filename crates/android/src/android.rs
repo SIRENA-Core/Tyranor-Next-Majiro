@@ -522,6 +522,26 @@ pub fn android_main(android: AndroidApp) {
             .with_tag("TYN-Majiro"),
     );
     platform_desktop::audio::install();
+    let dialogs = Java(android.clone());
+    engine::platform_services::install_dialog_handler(Box::new(move |request| {
+        use engine::platform_services::{DialogAnswer, DialogButton};
+        let buttons = (request.flags & 15) as i32;
+        let accepted = dialogs.with(|env, activity| {
+            env.with_local_frame(6, |env| {
+                let title = env.new_string(&request.title)?;
+                let message = env.new_string(&request.text)?;
+                env.call_method(activity, "confirmGame", "(Ljava/lang/String;Ljava/lang/String;I)Z",
+                    &[JValue::Object(&title), JValue::Object(&message), JValue::Int(buttons)])?.z()
+            })
+        }).unwrap_or(false);
+        DialogAnswer::new(match (buttons, accepted) {
+            (4, true) => DialogButton::Yes,
+            (4, false) => DialogButton::No,
+            (5, true) => DialogButton::Retry,
+            (_, true) | (0, _) => DialogButton::Ok,
+            _ => DialogButton::Cancel,
+        })
+    }));
     let clock = Java(android.clone());
     engine::platform_services::install_save_time_formatter(Box::new(move |time| {
         let millis = i64::try_from(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
@@ -544,9 +564,20 @@ pub fn android_main(android: AndroidApp) {
         );
         let language = settings.game_language();
         let profile_value = java.field("gameProfile")?;
+        let started = Instant::now();
+        let (patch, overlay, source) = match patch_select::select(&root, language)? {
+            patch_select::Source::Original => (None, None, "original"),
+            patch_select::Source::Patch(patch) => (Some(patch), None, "patch.toml"),
+            patch_select::Source::Installed(mut overlay) => {
+                overlay.on_script = Some(|name, paired| {
+                    log::info!("[SCRIPT] {name:?} paired={paired}");
+                });
+                (None, Some(overlay), "installed")
+            }
+        };
+        log::info!("[PATCH] source={source} selection_ms={}", started.elapsed().as_millis());
         let game_profile =
-            profile::resolve_game_profile(&profile_value, &root, &save_dir);
-        let patch = patch_select::select_patch(&root, language)?;
+            profile::resolve_with_overlay(&profile_value, &root, &save_dir, overlay.as_ref());
         let font_path = java.field("fontPath")?;
         let font = (!font_path.trim().is_empty())
             .then(|| PathBuf::from(font_path.trim()));
@@ -567,6 +598,7 @@ pub fn android_main(android: AndroidApp) {
             );
         }
         let mut vfs = Vfs::new(&root, &root).with_base_path(root.clone());
+        vfs.overlay = overlay.map(Box::new);
         if let Some(priority) = game_profile.arc_priority {
             vfs = vfs.with_arc_priority(priority);
         }
@@ -586,6 +618,7 @@ pub fn android_main(android: AndroidApp) {
         );
         let mut host =
             EngineHost::with_profile(vfs, font.as_deref(), patch, &game_profile)?;
+        log::info!("[PATCH] host_ready_ms={}", started.elapsed().as_millis());
         host.set_save_dir(save_dir.clone());
         let (bgm, voice, se) = settings.master_volumes();
         if let Some(value) = bgm {

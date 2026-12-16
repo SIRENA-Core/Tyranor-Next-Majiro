@@ -23,6 +23,10 @@ pub fn resolve_game_profile(
     root: &Path,
     save_dir: &Path,
 ) -> GameProfile {
+    resolve_with_overlay(profile, root, save_dir, None)
+}
+
+pub fn resolve_with_overlay(profile: &str, root: &Path, save_dir: &Path, overlay: Option<&engine::overlay::Overlay>) -> GameProfile {
     let supplied = profile.trim();
     if let Some(resolved) = explicit_profile(supplied) {
         eprintln!(
@@ -34,8 +38,9 @@ pub fn resolve_game_profile(
     if !supplied.is_empty() && !supplied.eq_ignore_ascii_case("auto") {
         eprintln!("[PROFILE] unknown profile {supplied:?}; auto-detecting");
     }
-    let env_dims = detect_client_dimensions(root);
-    let priority_volumes = has_priority_volume(root);
+    let env_dims = overlay.and_then(|o| o.env_dimensions(parse_env_dimensions))
+        .or_else(|| detect_client_dimensions(root));
+    let priority_volumes = overlay.is_some_and(|o| o.has_volumes()) || has_priority_volume(root);
 
     if let Some(base) = profile_from_saves(save_dir) {
         let mut resolved = *base;
@@ -61,7 +66,7 @@ pub fn resolve_game_profile(
             return *resolved;
         }
         let max_arc = detect_max_arc_version(root);
-        let base = if max_arc.unwrap_or(0) >= 3 {
+        let base = if overlay.is_some_and(|o| o.has_v3()) || max_arc.unwrap_or(0) >= 3 {
             GameProfile::RURI
         } else {
             GameProfile::OWARUSEKAI
@@ -85,7 +90,7 @@ pub fn resolve_game_profile(
 
     let max_arc = detect_max_arc_version(root);
     if max_arc.unwrap_or(0) >= 3 || priority_volumes {
-        let base = if max_arc.unwrap_or(0) >= 3 {
+        let base = if overlay.is_some_and(|o| o.has_v3()) || max_arc.unwrap_or(0) >= 3 {
             GameProfile::RURI
         } else {
             GameProfile::OWARUSEKAI
