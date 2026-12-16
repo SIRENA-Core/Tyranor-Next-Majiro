@@ -39,6 +39,10 @@ public final class MajiroActivity extends NativeActivity {
         return super.dispatchKeyEvent(event);
     }
     public synchronized int consumeBack() {int value=back; back=0; return value;}
+    public String formatSaveTime(long millis) {
+        return new java.text.SimpleDateFormat("yy/MM/dd HH:mm:ss", java.util.Locale.ROOT)
+                .format(new java.util.Date(millis));
+    }
     public void showError(String message) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;

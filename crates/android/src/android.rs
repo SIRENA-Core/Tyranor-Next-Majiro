@@ -522,6 +522,17 @@ pub fn android_main(android: AndroidApp) {
             .with_tag("TYN-Majiro"),
     );
     platform_desktop::audio::install();
+    let clock = Java(android.clone());
+    engine::platform_services::install_save_time_formatter(Box::new(move |time| {
+        let millis = i64::try_from(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        clock.with(|env, activity| {
+            env.with_local_frame(4, |env| {
+                let value = env.call_method(activity, "formatSaveTime", "(J)Ljava/lang/String;", &[JValue::Long(millis)])?.l()?;
+                let text: String = env.get_string(&JString::from(value))?.into();
+                Ok(text)
+            })
+        }).ok()
+    }));
     let android_for_error = android.clone();
     let java = Java(android.clone());
     let result = (|| -> Result<(), String> {
