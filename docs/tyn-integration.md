@@ -133,8 +133,8 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 
 - 用 `File.getCanonicalFile` 规范化 `GAME_DIR`，要求以 `/storage/` 开头；`/sdcard/` 会解析到真实共享路径。
 - 拒绝 `Android/data/` 和 `Android/obb/` 内目录；要求目录存在且为 Majiro 游戏目录：顶层有可读的 `.arc` 文件（`MajiroArcV1` / `MajiroArcV2` / `MajiroArcV3`，含分卷）或可读的 `start.mjo`。
-- 游戏目录除 `<游戏根目录>/savedata/` 外严格只读。编号档、快速档、`majiro_last.sav`、`majiro_external.sav`、`majiro_system.mss`、`majiro_readmark.mss` 与引擎配置全部写入 `<游戏根目录>/savedata/`（大小写不敏感复用已有目录、校验规范路径位于游戏目录内、临时文件原子替换、目录不可写时明确弹窗报错不回退私有目录）。宿主私有 `filesDir/games/<GAME_KEY>/` 仅保留旧版 `userdata/` 原件与一次性迁移标记 `migrated-to-game-dir`（迁移只复制缺失文件、不覆盖已有 PC 档、失败可重试、成功后不重复导入）。
-- 存档二进制格式与 PC 对齐：时间使用文件修改时间与设备本地时区；写盘时中文汉化模式将 UTF-8 说明、历史（40,000 字节定长 `history_buf`）与字符串变量转为 GBK（不可编码字符安全替换为 `?`，不改变结构长度），日文模式保留 CP932；读盘同时兼容 GBK、CP932 与此前写出的 UTF-8 旧档。
+- 游戏目录除 `<游戏根目录>/savedata/` 外严格只读。编号档、快速档、`majiro_last.sav`、`majiro_external.sav`、`majiro_system.mss`、`majiro_readmark.mss` 与引擎配置全部写入 `<游戏根目录>/savedata/`（大小写不敏感复用已有目录、校验规范路径位于游戏目录内、临时文件原子替换、目录不可写时明确弹窗报错不回退私有目录）。宿主私有 `filesDir/games/<GAME_KEY>/` 仅保留旧版 `userdata/` 原件与一次性迁移标记 `migrated-to-game-dir`（迁移只复制缺失文件、不覆盖已有 PC 档、部分失败时弹窗阻断启动以便重试、成功后不重复导入）；`filesDir/save-text-sidecars/` 按存档内容 SHA-256 存放 UTF-8 无损还原侧车（不进入 `savedata/`、与路径和 `GAME_KEY` 无关、上限 256 条按时间清理，卸载或清除宿主数据后自动回退编码启发式）。
+- 存档二进制格式与 PC 对齐：时间使用文件修改时间与设备本地时区；写盘时仅对已确认的简体中文来源（现成汉化或 `patch.toml` `locale` 为 `zh`/`zh-CN`/`zh-Hans`）将 UTF-8 说明、40,000 字节定长 `history_buf` 与字符串变量转为 GBK（GBK 缺失字符先用语义等价符号替代如 `・`→`·`、`〜`→`～`，无等价符号则写为 `?`，不改变结构长度），非中文补丁与日文模式保持 CP932（`ja` 模式重存中文档时保持整档 GBK 一致，不写坏为 `???`）；读盘在任意语言模式下均优先按内容哈希侧车逐字节无损还原，无侧车时按改进启发式（先严格 GBK/CP932 区分，再综合半角片假名/假名/GB2312 特征与同存档上下文倾向）兼容 GBK、CP932 与此前写出的 UTF-8 旧档。
 - `ja` 忽略两类补丁。若原始归档本身已被玩家替换，宿主无法恢复缺失的原版数据。
 - `auto` 和 `zh-CN` 先加载按名称排序的第一个含 `patch.toml` 的一级子目录，缺失或加载失败时再按文件名顺序检查顶层常规 EXE，选择首个通过容器、机制、脚本与归档验证的候选。两种来源不叠加。没有可用来源时 `auto` 记录原因并使用原版，`zh-CN` 报错。
 - 现成汉化的内嵌卷参与画布判定和资源查找，配套脚本沿用源指令地址。仅增加 EXE 不影响 GAME_KEY。详见[兼容范围与存档](installed-localization.md)。
