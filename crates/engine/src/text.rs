@@ -299,8 +299,82 @@ pub type TextTraceState = (
     usize,
     (i32, i32),
 );
+struct LazyFont {
+    path: Option<PathBuf>,
+    font: std::sync::OnceLock<Option<Font>>,
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
+}
+impl LazyFont {
+    fn loaded(font: Font) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(Some(font));
+        Self {
+            path: None,
+            font: cell,
+            #[cfg(test)]
+            attempts: std::sync::atomic::AtomicUsize::new(1),
+        }
+    }
+    fn pending(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            font: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn get(&self) -> Option<&Font> {
+        self.font
+            .get_or_init(|| {
+                #[cfg(test)]
+                self.attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = self.path.as_ref()?;
+                let started = std::time::Instant::now();
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        eprintln!(
+                            "[FONT] lazy load failed {}: {}",
+                            path.display(),
+                            error
+                        );
+                        return None;
+                    }
+                };
+                match Font::from_bytes(bytes, FontSettings::default()) {
+                    Ok(font) => {
+                        eprintln!(
+                            "[FONT] lazy-loaded {} in {}ms",
+                            path.display(),
+                            started.elapsed().as_millis()
+                        );
+                        Some(font)
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[FONT] lazy load failed {}: {}",
+                            path.display(),
+                            error
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+    #[cfg(test)]
+    fn is_loaded(&self) -> bool {
+        self.font.get().is_some()
+    }
+    #[cfg(test)]
+    fn load_attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 pub struct TextRenderer {
-    fonts: Vec<Font>,
+    fonts: Vec<LazyFont>,
     sc_font_index: Option<usize>,
     jp_font_index: Option<usize>,
     font_source: Option<PathBuf>,
@@ -355,21 +429,20 @@ impl TextRenderer {
         for path in &paths {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
-            fonts
-                .push(
-                    Font::from_bytes(bytes, FontSettings::default())
-                        .map_err(|e| {
-                            format!("failed to parse font {}: {e}", path.display())
-                        })?,
-                );
+            fonts.push(LazyFont::loaded(
+                Font::from_bytes(bytes, FontSettings::default())
+                    .map_err(|e| format!("failed to parse font {}: {e}", path.display()))?,
+            ));
         }
-        Ok(Self::from_fonts(fonts, Some(primary)))
+        Ok(Self::from_lazy_fonts(fonts, Some(primary)))
     }
     /// 加载带内置双脚本字体（SC 与 JP）的字体链：
-    /// 补丁/用户/游戏自带字体始终优先；随后按段落来源在内置 SC 与 JP 间切换主字体并互为回退。
+    /// 补丁/用户/游戏自带字体始终优先；启动时仅立即解析当前 `initial_script` 对应的主内置字体，
+    /// 另一套内置字体与系统兜底字体按需懒加载（首次缺字或遇到对应来源文字时解析，失败只记录一次）。
     pub fn load_with_script_fonts(
         sc_font: Option<&Path>,
         jp_font: Option<&Path>,
+        initial_script: FontScript,
         fallbacks: &[PathBuf],
     ) -> Result<Self, String> {
         let mut paths = Vec::new();
@@ -382,9 +455,11 @@ impl TextRenderer {
                 idx
             }
         };
+        let mut priority_end = 0usize;
         for fallback in fallbacks {
             if let Some(resolved) = resolve_font_path(Some(fallback)) {
-                push_unique(resolved);
+                let idx = push_unique(resolved);
+                priority_end = priority_end.max(idx + 1);
             }
         }
         let sc_font_index = sc_font
@@ -407,17 +482,31 @@ impl TextRenderer {
                 ),
             );
         }
-        let primary = paths[0].clone();
+        let eager_bundled = match initial_script {
+            FontScript::Japanese => jp_font_index.or(sc_font_index),
+            FontScript::SimplifiedChinese => sc_font_index.or(jp_font_index),
+        };
+        let primary = eager_bundled
+            .and_then(|idx| paths.get(idx))
+            .cloned()
+            .unwrap_or_else(|| paths[0].clone());
         let mut fonts = Vec::with_capacity(paths.len());
-        for path in &paths {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
-            fonts.push(
-                Font::from_bytes(bytes, FontSettings::default())
-                    .map_err(|e| format!("failed to parse font {}: {e}", path.display()))?,
-            );
+        for (idx, path) in paths.iter().enumerate() {
+            let should_load_now = idx < priority_end
+                || eager_bundled == Some(idx)
+                || (priority_end == 0 && eager_bundled.is_none() && idx == 0);
+            if should_load_now {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
+                fonts.push(LazyFont::loaded(
+                    Font::from_bytes(bytes, FontSettings::default())
+                        .map_err(|e| format!("failed to parse font {}: {e}", path.display()))?,
+                ));
+            } else {
+                fonts.push(LazyFont::pending(path.clone()));
+            }
         }
-        let mut renderer = Self::from_fonts(fonts, Some(primary));
+        let mut renderer = Self::from_lazy_fonts(fonts, Some(primary));
         renderer.set_script_font_indices(sc_font_index, jp_font_index);
         Ok(renderer)
     }
@@ -467,7 +556,7 @@ impl TextRenderer {
     pub fn prepend_font_bytes(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|error| format!("failed to parse font: {error}"))?;
-        self.fonts.insert(0, font);
+        self.fonts.insert(0, LazyFont::loaded(font));
         if let Some(idx) = &mut self.sc_font_index {
             *idx += 1;
         }
@@ -478,6 +567,9 @@ impl TextRenderer {
         Ok(())
     }
     fn from_fonts(fonts: Vec<Font>, font_source: Option<PathBuf>) -> Self {
+        Self::from_lazy_fonts(fonts.into_iter().map(LazyFont::loaded).collect(), font_source)
+    }
+    fn from_lazy_fonts(fonts: Vec<LazyFont>, font_source: Option<PathBuf>) -> Self {
         Self {
             fonts,
             sc_font_index: None,
@@ -678,6 +770,7 @@ impl TextRenderer {
     fn font_for_script(&self, ch: char, script: FontScript) -> Option<&Font> {
         self.font_index_for(ch, script)
             .and_then(|index| self.fonts.get(index))
+            .and_then(LazyFont::get)
     }
     #[cfg(test)]
     fn font_index(&self, ch: char) -> Option<usize> {
@@ -687,10 +780,15 @@ impl TextRenderer {
         if self.fonts.is_empty() {
             return None;
         }
+        let has_glyph = |index: usize| {
+            self.fonts[index]
+                .get()
+                .is_some_and(|font| font.lookup_glyph_index(ch) != 0)
+        };
         if let (Some(sc_idx), Some(jp_idx)) = (self.sc_font_index, self.jp_font_index) {
             let bundled_start = sc_idx.min(jp_idx);
             for index in 0..bundled_start {
-                if self.fonts[index].lookup_glyph_index(ch) != 0 {
+                if has_glyph(index) {
                     return Some(index);
                 }
             }
@@ -698,23 +796,28 @@ impl TextRenderer {
                 FontScript::Japanese => (jp_idx, sc_idx),
                 FontScript::SimplifiedChinese => (sc_idx, jp_idx),
             };
-            if self.fonts[primary].lookup_glyph_index(ch) != 0 {
+            if has_glyph(primary) {
                 return Some(primary);
             }
-            if self.fonts[secondary].lookup_glyph_index(ch) != 0 {
+            if has_glyph(secondary) {
                 return Some(secondary);
             }
             for index in (sc_idx.max(jp_idx) + 1)..self.fonts.len() {
-                if self.fonts[index].lookup_glyph_index(ch) != 0 {
+                if has_glyph(index) {
                     return Some(index);
                 }
             }
-            return Some(primary);
+            if self.fonts[primary].get().is_some() {
+                return Some(primary);
+            }
+            if self.fonts[secondary].get().is_some() {
+                return Some(secondary);
+            }
+            return self.fonts.iter().position(|slot| slot.get().is_some());
         }
-        self.fonts
-            .iter()
-            .position(|font| font.lookup_glyph_index(ch) != 0)
-            .or(Some(0))
+        (0..self.fonts.len())
+            .find(|&index| has_glyph(index))
+            .or_else(|| self.fonts.iter().position(|slot| slot.get().is_some()))
     }
     fn dilate_for(&self, glyph: &PendingGlyph) -> bool {
         self.font_bold || self.default_pseudo_bold || glyph.pseudo_bold
@@ -739,7 +842,15 @@ impl TextRenderer {
         if let Some(raster) = self.glyph_cache.get(&key) {
             return std::sync::Arc::clone(raster);
         }
-        let font = &self.fonts[font_index];
+        let Some(font) = self.fonts[font_index].get() else {
+            return std::sync::Arc::new(RasterGlyph {
+                width: 0,
+                height: 0,
+                xmin: 0,
+                ymin: 0,
+                mask: Vec::new(),
+            });
+        };
         let mut raster = if raster_scale == 1.0 {
             raster_glyph(font, *glyph, self.font_anti)
         } else {
@@ -2596,6 +2707,145 @@ mod tests {
                 ('B', 80, 30, 12, FontScript::SimplifiedChinese),
             ]
         );
+    }
+
+    #[test]
+    fn lazy_script_fonts_match_eager_selection_and_load_on_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "majiro_lazy_font_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sc_path = dir.join("sc.ttf");
+        let jp_path = dir.join("jp.ttf");
+        let extra_path = dir.join("extra.ttf");
+        let sc_bytes = crate::fontpatch::test_support::minimal_ttf(&['A', 'B', 'C']);
+        let jp_bytes = crate::fontpatch::test_support::minimal_ttf(&['A', 'B', 'D']);
+        let extra_bytes = crate::fontpatch::test_support::minimal_ttf(&['E']);
+        std::fs::write(&sc_path, &sc_bytes).unwrap();
+        std::fs::write(&jp_path, &jp_bytes).unwrap();
+        std::fs::write(&extra_path, &extra_bytes).unwrap();
+
+        // 构造带懒加载 SC 与兜底字体的渲染器（初始仅立即加载 JP）
+        let jp_font = Font::from_bytes(jp_bytes.clone(), FontSettings::default()).unwrap();
+        let mut lazy = TextRenderer::from_lazy_fonts(
+            vec![
+                LazyFont::pending(sc_path.clone()),
+                LazyFont::loaded(jp_font),
+                LazyFont::pending(extra_path.clone()),
+            ],
+            Some(jp_path.clone()),
+        );
+        lazy.set_script_font_indices(Some(0), Some(1));
+
+        // 构造全量立即加载的对照组
+        let mut eager = TextRenderer::from_ordered_font_bytes(
+            vec![sc_bytes, jp_bytes, extra_bytes],
+            false,
+        )
+        .unwrap();
+        eager.set_script_font_indices(Some(0), Some(1));
+
+        // 初始状态：只有 JP 已加载，SC 与兜底均未加载
+        assert!(!lazy.fonts[0].is_loaded());
+        assert_eq!(lazy.fonts[0].load_attempts(), 0);
+        assert!(lazy.fonts[1].is_loaded());
+        assert!(!lazy.fonts[2].is_loaded());
+        assert_eq!(lazy.fonts[2].load_attempts(), 0);
+
+        // 查询 JP 已有字符：不触发 SC 或兜底加载，且与对照组一致
+        for ch in ['A', 'B', 'D'] {
+            assert_eq!(
+                lazy.font_index_for(ch, FontScript::Japanese),
+                eager.font_index_for(ch, FontScript::Japanese)
+            );
+        }
+        assert!(!lazy.fonts[0].is_loaded());
+        assert_eq!(lazy.fonts[0].load_attempts(), 0);
+        assert!(!lazy.fonts[2].is_loaded());
+
+        // 查询 JP 缺失、SC 有的字符 'C'：触发 SC 懒加载，仍不加载兜底
+        assert_eq!(
+            lazy.font_index_for('C', FontScript::Japanese),
+            eager.font_index_for('C', FontScript::Japanese)
+        );
+        assert!(lazy.fonts[0].is_loaded());
+        assert_eq!(lazy.fonts[0].load_attempts(), 1);
+        assert!(!lazy.fonts[2].is_loaded());
+
+        // 查询 SC 与 JP 均缺失、兜底有的字符 'E'：触发兜底懒加载
+        assert_eq!(
+            lazy.font_index_for('E', FontScript::Japanese),
+            eager.font_index_for('E', FontScript::Japanese)
+        );
+        assert!(lazy.fonts[2].is_loaded());
+        assert_eq!(lazy.fonts[2].load_attempts(), 1);
+
+        // 两种脚本下的全部选择结果与立即加载完全一致
+        for script in [FontScript::Japanese, FontScript::SimplifiedChinese] {
+            for ch in ['A', 'B', 'C', 'D', 'E', 'Z'] {
+                assert_eq!(
+                    lazy.font_index_for(ch, script),
+                    eager.font_index_for(ch, script),
+                    "mismatch for {ch:?} in {script:?}"
+                );
+            }
+        }
+
+        // 同时验证 load_with_script_fonts 入口在 Japanese 初始模式下不提前加载 SC
+        let loaded = TextRenderer::load_with_script_fonts(
+            Some(&sc_path),
+            Some(&jp_path),
+            FontScript::Japanese,
+            &[],
+        )
+        .unwrap();
+        assert!(!loaded.fonts[0].is_loaded());
+        assert!(loaded.fonts[1].is_loaded());
+        if loaded.fonts.len() > 2 {
+            assert!(!loaded.fonts[2].is_loaded());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_font_failure_retries_only_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "majiro_lazy_fail_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("corrupt.ttf");
+        std::fs::write(&bad_path, b"not a valid font file").unwrap();
+
+        let jp_bytes = crate::fontpatch::test_support::minimal_ttf(&['A']);
+        let jp_font = Font::from_bytes(jp_bytes, FontSettings::default()).unwrap();
+        let mut renderer = TextRenderer::from_lazy_fonts(
+            vec![LazyFont::pending(bad_path), LazyFont::loaded(jp_font)],
+            None,
+        );
+        renderer.set_script_font_indices(Some(0), Some(1));
+
+        // 多次查询缺失字符：坏字体只尝试加载一次，不反复重试，并安全回退到可用字体
+        for _ in 0..5 {
+            assert_eq!(
+                renderer.font_index_for('Z', FontScript::SimplifiedChinese),
+                Some(1)
+            );
+        }
+        assert_eq!(renderer.fonts[0].load_attempts(), 1);
+        assert!(renderer.fonts[0].get().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

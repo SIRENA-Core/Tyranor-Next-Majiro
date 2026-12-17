@@ -622,10 +622,23 @@ pub fn android_main(android: AndroidApp) {
                 .unwrap_or_else(|| "<none>".to_owned()),
             language.as_str(),
         );
+        let initial_script = if source == "installed"
+            || patch.as_ref().is_some_and(|p| {
+                p.locale()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("zh")
+            })
+        {
+            engine::text::FontScript::SimplifiedChinese
+        } else {
+            engine::text::FontScript::Japanese
+        };
         let mut host = EngineHost::with_profile_and_script_fonts(
             vfs,
             font.as_deref(),
             jp_font.as_deref(),
+            initial_script,
             patch,
             &game_profile,
         )?;

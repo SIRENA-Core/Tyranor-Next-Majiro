@@ -478,6 +478,7 @@ impl EngineHost {
         vfs: Vfs,
         sc_font_path: Option<&Path>,
         jp_font_path: Option<&Path>,
+        initial_script: crate::text::FontScript,
         patch: Option<PatchBundle>,
         profile: &crate::profile::GameProfile,
     ) -> Result<Self, String> {
@@ -495,6 +496,7 @@ impl EngineHost {
         let text_renderer = TextRenderer::load_with_script_fonts(
             sc_font_path,
             jp_font_path,
+            initial_script,
             &priority_fonts,
         )?;
         if let Some(path) = text_renderer.font_source() {
