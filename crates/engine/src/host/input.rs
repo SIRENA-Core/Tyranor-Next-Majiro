@@ -188,6 +188,7 @@ impl EngineHost {
             mask,
             now,
         );
+        self.pointer_poll_generation = self.pointer_poll_generation.wrapping_add(1);
         event.map(|(callback_hash, args)| HotspotEvent {
             callback_hash,
             args,
@@ -203,14 +204,20 @@ impl EngineHost {
         active
     }
     pub(super) fn mouse_x_impl(&mut self) -> i32 {
+        self.pointer_poll_generation = self.pointer_poll_generation.wrapping_add(1);
         self.logical_pointer_override
             .map(|position| position.0)
             .unwrap_or_else(|| self.mouse_pos.0.saturating_add(self.viewport_offset.0))
     }
     pub(super) fn mouse_y_impl(&mut self) -> i32 {
+        self.pointer_poll_generation = self.pointer_poll_generation.wrapping_add(1);
         self.logical_pointer_override
             .map(|position| position.1)
             .unwrap_or_else(|| self.mouse_pos.1.saturating_add(self.viewport_offset.1))
+    }
+    /// 脚本轮询指针坐标（`$mouse_x`/`$mouse_y`）或引擎热区处理后的单调递增计数。
+    pub fn pointer_poll_generation(&self) -> u64 {
+        self.pointer_poll_generation
     }
     pub fn pointer_client_position(&self) -> (i32, i32) {
         self.mouse_pos

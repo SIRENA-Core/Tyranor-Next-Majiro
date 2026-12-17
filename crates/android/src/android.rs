@@ -400,9 +400,13 @@ impl ApplicationHandler<AndroidEvent> for App {
             }
             WindowEvent::Touch(touch_ev) => {
                 let (x, y) = self.logical_pointer((touch_ev.location.x, touch_ev.location.y));
+                let poll_gen = self
+                    .session
+                    .as_ref()
+                    .map_or(0, GameSession::pointer_poll_generation);
                 let inputs = match touch_ev.phase {
                     TouchPhase::Started => {
-                        self.touch.on_start(touch_ev.id, (x, y), Instant::now())
+                        self.touch.on_start(touch_ev.id, (x, y), Instant::now(), poll_gen)
                     }
                     TouchPhase::Moved => self.touch.on_move(touch_ev.id, (x, y)),
                     TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -464,7 +468,8 @@ impl ApplicationHandler<AndroidEvent> for App {
             .touch
             .pending_hover_pos()
             .is_some_and(|(x, y)| session.hotspot_hover_pending_at(x, y));
-        for input in self.touch.before_frame(hover_pending, now) {
+        let poll_gen_before = session.pointer_poll_generation();
+        for input in self.touch.before_frame(hover_pending, poll_gen_before, now) {
             session.on_input(input);
         }
 
@@ -484,10 +489,8 @@ impl ApplicationHandler<AndroidEvent> for App {
             .touch
             .pending_hover_pos()
             .is_some_and(|(x, y)| session.hotspot_hover_pending_at(x, y));
-        let hover_ready_now =
-            self.touch.pending_hover_pos().is_some() && !next_hover_pending;
-        if self.touch.needs_immediate_poll()
-            || hover_ready_now
+        let next_poll_gen = session.pointer_poll_generation();
+        if self.touch.needs_immediate_poll(next_hover_pending, next_poll_gen)
             || self.pending_right_release.is_some()
         {
             el.set_control_flow(ControlFlow::Poll);
@@ -499,7 +502,7 @@ impl ApplicationHandler<AndroidEvent> for App {
                     Instant::now() + Duration::from_micros(micros),
                 ),
             };
-            if let Some(deadline) = self.touch.hover_wait_deadline() {
+            if let Some(deadline) = self.touch.hover_wait_deadline(next_hover_pending) {
                 let capped = deadline.min(Instant::now() + Duration::from_millis(16));
                 flow = match flow {
                     ControlFlow::Poll => ControlFlow::Poll,
