@@ -8,7 +8,7 @@
 
 ## 内置字体
 
-Android 内置 Noto Sans SC Regular 与 Noto Sans JP Regular（均为 SIL OFL 1.1），授权全文随字体位于 `android/app/src/main/assets/fonts/OFL.txt` 并打入 APK。它们不是游戏资源。
+Android 内置 Noto Sans SC Regular 与 Noto Sans JP Regular（均为 SIL OFL 1.1），授权全文随字体位于 `android/app/src/main/assets/fonts/OFL.txt` 并打入 APK。启动时只立即解析当前语言主字体，另一套内置字体与系统兜底字体按需懒加载。它们不是游戏资源。
 
 - **Noto Sans SC Regular**（译文 / 运行时 UTF-8 优先，与 JP 互为缺字回退）：
   - 源字体来自 Google Fonts 的固定提交 `1179807583d55291a13604e30b6affd988d08bb4`，路径 `ofl/notosanssc/NotoSansSC[wght].ttf`，源 SHA-256：`a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da`。
