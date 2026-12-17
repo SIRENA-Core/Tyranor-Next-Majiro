@@ -5,11 +5,13 @@
     <string name="wrong_engine">起動リクエストで指定されたエンジンが異なります。</string>
     <string name="missing_directory">有効なゲームフォルダー GAME_DIR が指定されていません。</string>
     <string name="shared_storage_required">共有ストレージ上のゲームフォルダーを指定してください。</string>
-    <string name="storage_permission">Majiro がゲームフォルダーを読み取るには、すべてのファイルへのアクセス権限が必要です。設定で許可してから戻ってください。</string>
+    <string name="storage_permission">Majiro がゲームフォルダーの読み取りと savedata へのセーブ書き込みを行うには、すべてのファイルへのアクセス権限が必要です。設定で許可してから戻ってください。</string>
     <string name="open_settings">設定を開く</string>
     <string name="unreadable_directory">ゲームフォルダーを読み取れないか、Majiro のゲームデータ（.arc / start.mjo）がありません。</string>
     <string name="key_mismatch">GAME_KEY がゲームフォルダーと一致しません。</string>
-    <string name="save_dir_failed">セーブフォルダーを作成できません。</string>
+    <string name="save_dir_failed">ゲームフォルダー内に savedata フォルダーを作成または開けません。</string>
+    <string name="save_dir_unwritable">ゲームフォルダー内の savedata フォルダーに書き込めません。権限と空き容量を確認してください。</string>
+    <string name="save_dir_escape">savedata のパスがゲームフォルダー外を指しているため使用できません。</string>
     <string name="font_install_failed">内蔵フォントをインストールできません。</string>
     <string name="launch_failed">Majiro の起動に失敗しました</string>
     <string name="return_to_tyn">TYN に戻る</string>

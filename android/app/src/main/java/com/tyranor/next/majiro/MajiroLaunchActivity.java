@@ -72,8 +72,34 @@ public final class MajiroLaunchActivity extends Activity {
             if(request.legacyKey!=null && !request.legacyKey.equals(key.toString())) {
                 throw new IllegalArgumentException(ui.getString(R.string.key_mismatch));
             }
-            File save=new File(getFilesDir(),"games/"+key+"/userdata");
-            if(!save.isDirectory() && !save.mkdirs()) throw new IllegalStateException(ui.getString(R.string.save_dir_failed));
+            File save;
+            try {
+                save = MajiroSaveDir.resolveAndPrepare(root, MajiroSaveDir.DEFAULT_DIR_NAME);
+            } catch (MajiroSaveDir.SaveDirException e) {
+                int msgRes;
+                switch (e.kind) {
+                    case NOT_WRITABLE:
+                        msgRes = R.string.save_dir_unwritable;
+                        break;
+                    case SYMLINK_ESCAPE:
+                        msgRes = R.string.save_dir_escape;
+                        break;
+                    default:
+                        msgRes = R.string.save_dir_failed;
+                        break;
+                }
+                throw new IllegalStateException(ui.getString(msgRes), e);
+            }
+            File legacyDir = new File(getFilesDir(), "games/" + key + "/userdata");
+            File markerFile = new File(getFilesDir(), "games/" + key + "/" + MajiroSaveDir.MIGRATION_MARKER);
+            MajiroSaveDir.MigrationResult migration =
+                    MajiroSaveDir.migrateLegacyIfNeeded(legacyDir, markerFile, save);
+            if (migration.copied > 0 || migration.failed > 0) {
+                android.util.Log.i(TAG, "legacy save migration: copied=" + migration.copied
+                        + " skipped=" + migration.skipped
+                        + " failed=" + migration.failed
+                        + " marker=" + migration.markerWritten);
+            }
             File font=new File(getFilesDir(),"NotoSansSC-Regular-v1.ttf");
             if(!font.isFile()) {
                 File temporary=new File(getFilesDir(),"NotoSansSC-Regular.tmp");
