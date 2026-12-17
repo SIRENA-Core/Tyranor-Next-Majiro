@@ -149,6 +149,13 @@ impl FontStyle {
         face.contains("明朝")
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontScript {
+    /// 原文（CP932）优先使用内置日文字体（JP），缺字时回退 SC。
+    Japanese,
+    /// 译文（运行时 UTF-8）优先使用内置简体中文字体（SC），缺字时回退 JP。
+    SimplifiedChinese,
+}
 #[derive(Clone, Copy)]
 struct PendingGlyph {
     ch: char,
@@ -162,6 +169,7 @@ struct PendingGlyph {
     background: i32,
     pseudo_bold: bool,
     page_index: u32,
+    script: FontScript,
 }
 #[derive(Clone)]
 struct DialogSnapshot {
@@ -293,6 +301,8 @@ pub type TextTraceState = (
 );
 pub struct TextRenderer {
     fonts: Vec<Font>,
+    sc_font_index: Option<usize>,
+    jp_font_index: Option<usize>,
     font_source: Option<PathBuf>,
     dialogue: DialogueState,
     fontout: HashMap<u32, Vec<FontoutState>>,
@@ -355,6 +365,67 @@ impl TextRenderer {
         }
         Ok(Self::from_fonts(fonts, Some(primary)))
     }
+    /// 加载带内置双脚本字体（SC 与 JP）的字体链：
+    /// 补丁/用户/游戏自带字体始终优先；随后按段落来源在内置 SC 与 JP 间切换主字体并互为回退。
+    pub fn load_with_script_fonts(
+        sc_font: Option<&Path>,
+        jp_font: Option<&Path>,
+        fallbacks: &[PathBuf],
+    ) -> Result<Self, String> {
+        let mut paths = Vec::new();
+        let mut push_unique = |path: PathBuf| -> usize {
+            if let Some(pos) = paths.iter().position(|existing| existing == &path) {
+                pos
+            } else {
+                let idx = paths.len();
+                paths.push(path);
+                idx
+            }
+        };
+        for fallback in fallbacks {
+            if let Some(resolved) = resolve_font_path(Some(fallback)) {
+                push_unique(resolved);
+            }
+        }
+        let sc_font_index = sc_font
+            .and_then(|path| resolve_font_path(Some(path)))
+            .map(&mut push_unique);
+        let jp_font_index = jp_font
+            .and_then(|path| resolve_font_path(Some(path)))
+            .map(&mut push_unique);
+        if let Some(system) = resolve_font_path(None) {
+            push_unique(system);
+        }
+        if paths.is_empty() {
+            return Err(
+                sc_font.or(jp_font).map_or_else(
+                    || {
+                        "no usable CJK system font found; pass --font <TTF/TTC>"
+                            .to_string()
+                    },
+                    |path| format!("font file does not exist: {}", path.display()),
+                ),
+            );
+        }
+        let primary = paths[0].clone();
+        let mut fonts = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read font {}: {e}", path.display()))?;
+            fonts.push(
+                Font::from_bytes(bytes, FontSettings::default())
+                    .map_err(|e| format!("failed to parse font {}: {e}", path.display()))?,
+            );
+        }
+        let mut renderer = Self::from_fonts(fonts, Some(primary));
+        renderer.set_script_font_indices(sc_font_index, jp_font_index);
+        Ok(renderer)
+    }
+    pub fn set_script_font_indices(&mut self, sc: Option<usize>, jp: Option<usize>) {
+        self.sc_font_index = sc.filter(|&idx| idx < self.fonts.len());
+        self.jp_font_index = jp.filter(|&idx| idx < self.fonts.len());
+        self.glyph_cache.clear();
+    }
     /// Loads ordered font bytes without a designated fallback: entries are
     /// looked up from first to last. With `system_fallback` a best-effort system
     /// font is appended after all supplied fonts.
@@ -397,12 +468,20 @@ impl TextRenderer {
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|error| format!("failed to parse font: {error}"))?;
         self.fonts.insert(0, font);
+        if let Some(idx) = &mut self.sc_font_index {
+            *idx += 1;
+        }
+        if let Some(idx) = &mut self.jp_font_index {
+            *idx += 1;
+        }
         self.glyph_cache.clear();
         Ok(())
     }
     fn from_fonts(fonts: Vec<Font>, font_source: Option<PathBuf>) -> Self {
         Self {
             fonts,
+            sc_font_index: None,
+            jp_font_index: None,
             font_source,
             dialogue: DialogueState::default(),
             fontout: HashMap::new(),
@@ -510,7 +589,7 @@ impl TextRenderer {
                     let raw = transform_inline_bytes(c_bytes(&raw));
                     let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
                     readable.push_str(&decoded);
-                    self.push_text(&decoded);
+                    self.push_text_with_script(&decoded, FontScript::Japanese);
                 }
                 TextToken::Control(control) => self.consume_control(&control),
             }
@@ -526,7 +605,7 @@ impl TextRenderer {
             match token {
                 crate::patch::LocalizedToken::Text(text) => {
                     readable.push_str(text);
-                    self.push_text(text);
+                    self.push_text_with_script(text, FontScript::SimplifiedChinese);
                 }
                 crate::patch::LocalizedToken::Control(control) => {
                     self.consume_control(control);
@@ -535,7 +614,7 @@ impl TextRenderer {
         }
         readable
     }
-    fn push_text(&mut self, text: &str) {
+    fn push_text_with_script(&mut self, text: &str, script: FontScript) {
         if text.is_empty() {
             return;
         }
@@ -554,7 +633,7 @@ impl TextRenderer {
                 self.dialogue.newline();
             }
             let size = style.size.max(1) as f32;
-            let horizontal_scale = self.console_horizontal_scale(ch, size, advance);
+            let horizontal_scale = self.console_horizontal_scale(ch, size, advance, script);
             self.dialogue
                 .pending
                 .push(PendingGlyph {
@@ -569,6 +648,7 @@ impl TextRenderer {
                     background: style.background,
                     pseudo_bold: style.is_mingcho(),
                     page_index: self.dialogue.layout_page,
+                    script,
                 });
             self.dialogue.x = self.dialogue.x.saturating_add(advance);
         }
@@ -576,30 +656,65 @@ impl TextRenderer {
             self.dialogue.final_cursor = Some((self.dialogue.x, self.dialogue.y));
         }
     }
-    fn console_horizontal_scale(&self, ch: char, size: f32, advance: i32) -> f32 {
-        let measured = self.metric_advance_width(ch, size);
+    fn console_horizontal_scale(
+        &self,
+        ch: char,
+        size: f32,
+        advance: i32,
+        script: FontScript,
+    ) -> f32 {
+        let measured = self.metric_advance_width(ch, size, script);
         if measured > 0.0 {
             (advance as f32 / measured).clamp(0.05, 16.0)
         } else {
             1.0
         }
     }
-    fn metric_advance_width(&self, ch: char, size: f32) -> f32 {
-        self.font_for(ch)
+    fn metric_advance_width(&self, ch: char, size: f32, script: FontScript) -> f32 {
+        self.font_for_script(ch, script)
             .map(|font| font.metrics(ch, size).advance_width)
             .unwrap_or(0.0)
     }
-    fn font_for(&self, ch: char) -> Option<&Font> {
-        self.fonts
-            .iter()
-            .find(|font| font.lookup_glyph_index(ch) != 0)
-            .or_else(|| self.fonts.first())
+    fn font_for_script(&self, ch: char, script: FontScript) -> Option<&Font> {
+        self.font_index_for(ch, script)
+            .and_then(|index| self.fonts.get(index))
     }
+    #[cfg(test)]
     fn font_index(&self, ch: char) -> Option<usize> {
+        self.font_index_for(ch, FontScript::SimplifiedChinese)
+    }
+    fn font_index_for(&self, ch: char, script: FontScript) -> Option<usize> {
+        if self.fonts.is_empty() {
+            return None;
+        }
+        if let (Some(sc_idx), Some(jp_idx)) = (self.sc_font_index, self.jp_font_index) {
+            let bundled_start = sc_idx.min(jp_idx);
+            for index in 0..bundled_start {
+                if self.fonts[index].lookup_glyph_index(ch) != 0 {
+                    return Some(index);
+                }
+            }
+            let (primary, secondary) = match script {
+                FontScript::Japanese => (jp_idx, sc_idx),
+                FontScript::SimplifiedChinese => (sc_idx, jp_idx),
+            };
+            if self.fonts[primary].lookup_glyph_index(ch) != 0 {
+                return Some(primary);
+            }
+            if self.fonts[secondary].lookup_glyph_index(ch) != 0 {
+                return Some(secondary);
+            }
+            for index in (sc_idx.max(jp_idx) + 1)..self.fonts.len() {
+                if self.fonts[index].lookup_glyph_index(ch) != 0 {
+                    return Some(index);
+                }
+            }
+            return Some(primary);
+        }
         self.fonts
             .iter()
             .position(|font| font.lookup_glyph_index(ch) != 0)
-            .or_else(|| (!self.fonts.is_empty()).then_some(0))
+            .or(Some(0))
     }
     fn dilate_for(&self, glyph: &PendingGlyph) -> bool {
         self.font_bold || self.default_pseudo_bold || glyph.pseudo_bold
@@ -820,7 +935,10 @@ impl TextRenderer {
             if !size_metrics.iter().any(|(known, _)| *known == key) {
                 let metrics = self.cell_metrics(
                     glyph.size,
-                    glyphs.iter().filter(|item| item.size.to_bits() == key).map(|item| item.ch),
+                    glyphs
+                        .iter()
+                        .filter(|item| item.size.to_bits() == key)
+                        .map(|item| (item.ch, item.script)),
                 );
                 size_metrics.push((key, metrics));
             }
@@ -829,7 +947,7 @@ impl TextRenderer {
         let mut foreground_layers = Vec::new();
         let mut bounds = None;
         for glyph in glyphs {
-            let font_index = self.font_index(glyph.ch)?;
+            let font_index = self.font_index_for(glyph.ch, glyph.script)?;
             let cell = size_metrics
                 .iter()
                 .find(|(key, _)| *key == glyph.size.to_bits())
@@ -918,15 +1036,27 @@ impl TextRenderer {
     fn cell_metrics(
         &self,
         size: f32,
-        chars: impl Iterator<Item = char>,
+        chars: impl Iterator<Item = (char, FontScript)>,
     ) -> CellMetrics {
         let mut top_above = 0i32;
         let mut bottom_below = 0i32;
-        for ch in ['国', 'H', 'g'].into_iter().chain(chars) {
+        let mut default_script = FontScript::Japanese;
+        let collected: Vec<(char, FontScript)> = chars.collect();
+        if let Some(&(_, script)) = collected.first() {
+            default_script = script;
+        }
+        for (ch, script) in [
+            ('国', default_script),
+            ('H', default_script),
+            ('g', default_script),
+        ]
+        .into_iter()
+        .chain(collected)
+        {
             if ch == '\n' || ch == '\r' {
                 continue;
             }
-            let Some(font) = self.font_for(ch) else {
+            let Some(font) = self.font_for_script(ch, script) else {
                 continue;
             };
             let metrics = font.metrics(ch, size);
@@ -939,7 +1069,7 @@ impl TextRenderer {
         }
         let cell_height = size.round().max(1.0);
         let ink = top_above.saturating_add(bottom_below).max(1) as f32;
-        let available = (cell_height - 2.0).max(1.0);
+        let available = cell_height;
         let vertical_scale = (available / ink).min(1.0);
         let baseline = (cell_height - ink * vertical_scale) * 0.5
             + top_above as f32 * vertical_scale;
@@ -955,14 +1085,17 @@ impl TextRenderer {
             if !size_metrics.iter().any(|(known, _)| *known == key) {
                 let metrics = self.cell_metrics(
                     glyph.size,
-                    glyphs.iter().filter(|item| item.size.to_bits() == key).map(|item| item.ch),
+                    glyphs
+                        .iter()
+                        .filter(|item| item.size.to_bits() == key)
+                        .map(|item| (item.ch, item.script)),
                 );
                 size_metrics.push((key, metrics));
             }
         }
         let mut prepared = Vec::with_capacity(glyphs.len());
         for glyph in glyphs {
-            let Some(font_index) = self.font_index(glyph.ch) else {
+            let Some(font_index) = self.font_index_for(glyph.ch, glyph.script) else {
                 continue;
             };
             let cell = size_metrics
@@ -1100,7 +1233,7 @@ impl TextRenderer {
         presentation_scale: u32,
     ) -> (bool, Option<PresentationText>) {
         let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(c_bytes(text));
-        self.render_fontout_unicode_scaled(
+        self.render_fontout_unicode_scaled_with_script(
             context_id,
             &decoded,
             layout,
@@ -1108,6 +1241,7 @@ impl TextRenderer {
             height,
             pixels,
             presentation_scale,
+            FontScript::Japanese,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1120,6 +1254,29 @@ impl TextRenderer {
         height: u32,
         pixels: &mut [u8],
         presentation_scale: u32,
+    ) -> (bool, Option<PresentationText>) {
+        self.render_fontout_unicode_scaled_with_script(
+            context_id,
+            text,
+            layout,
+            width,
+            height,
+            pixels,
+            presentation_scale,
+            FontScript::SimplifiedChinese,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_fontout_unicode_scaled_with_script(
+        &mut self,
+        context_id: u32,
+        text: &str,
+        layout: FontoutBox,
+        width: u32,
+        height: u32,
+        pixels: &mut [u8],
+        presentation_scale: u32,
+        script: FontScript,
     ) -> (bool, Option<PresentationText>) {
         if text.is_empty() {
             return (false, None);
@@ -1135,7 +1292,7 @@ impl TextRenderer {
             layout.width.unwrap_or(0),
             |ch| {
                 if proportional {
-                    self.metric_advance_width(ch, size).ceil() as i32
+                    self.metric_advance_width(ch, size, script).ceil() as i32
                 } else if (ch as u32) < 128 {
                     half
                 } else {
@@ -1168,7 +1325,7 @@ impl TextRenderer {
         let origin_y = state.y.saturating_add(offset_y);
         let mut glyphs = Vec::with_capacity(boxed.placements.len());
         for placement in &boxed.placements {
-            let measured = self.metric_advance_width(placement.ch, size);
+            let measured = self.metric_advance_width(placement.ch, size, script);
             let horizontal_scale = if measured > 0.0 {
                 (placement.advance as f32 / measured).clamp(0.05, 16.0)
             } else {
@@ -1186,6 +1343,7 @@ impl TextRenderer {
                 background: state.style.background,
                 pseudo_bold: state.style.is_mingcho(),
                 page_index: 0,
+                script,
             });
         }
         let clip = (
@@ -1373,28 +1531,29 @@ fn intersect_bounds(
     (clipped.2 > clipped.0 && clipped.3 > clipped.1).then_some(clipped)
 }
 fn raster_glyph(font: &Font, glyph: PendingGlyph, anti: bool) -> RasterGlyph {
-    if !anti {
-        let (metrics, mut mask) = font.rasterize(glyph.ch, glyph.size);
-        threshold_mask(&mut mask);
-        let (height, mask, ymin) = vertical_resample(
-            metrics.width,
-            metrics.height,
-            mask,
-            metrics.ymin,
-            glyph.vertical_scale,
-        );
-        let (width, mask) =
-            horizontal_resample(metrics.width, height, &mask, glyph.horizontal_scale);
-        return RasterGlyph {
-            width,
-            height,
-            xmin: (metrics.xmin as f32 * glyph.horizontal_scale).floor() as i32,
-            ymin,
-            mask,
-        };
-    }
-    let scale = 4usize;
-    let (metrics, high) = font.rasterize(glyph.ch, glyph.size * scale as f32);
+    raster_glyph_with_scale(font, glyph, anti, 1.0)
+}
+fn raster_glyph_scaled(
+    font: &Font,
+    glyph: PendingGlyph,
+    anti: bool,
+    scale: f32,
+) -> RasterGlyph {
+    raster_glyph_with_scale(font, glyph, anti, scale)
+}
+fn raster_glyph_with_scale(
+    font: &Font,
+    glyph: PendingGlyph,
+    anti: bool,
+    raster_scale: f32,
+) -> RasterGlyph {
+    let raster_scale = raster_scale.max(0.01);
+    let supersample = if raster_scale <= 1.0 {
+        4.0f32
+    } else {
+        (4.0 / raster_scale).ceil().max(2.0)
+    };
+    let (metrics, high) = font.rasterize(glyph.ch, glyph.size * raster_scale * supersample);
     if metrics.width == 0 || metrics.height == 0 {
         return RasterGlyph {
             width: 0,
@@ -1404,122 +1563,123 @@ fn raster_glyph(font: &Font, glyph: PendingGlyph, anti: bool) -> RasterGlyph {
             mask: Vec::new(),
         };
     }
-    let down_width = metrics.width.div_ceil(scale);
-    let down_height = metrics.height.div_ceil(scale);
-    let mut down = vec![0u8; down_width * down_height];
-    for y in 0..down_height {
-        for x in 0..down_width {
-            let mut sum = 0u32;
-            let mut weights = 0u32;
-            for sy in 0..scale {
-                for sx in 0..scale {
-                    let hx = x * scale + sx;
-                    let hy = y * scale + sy;
-                    if hx >= metrics.width || hy >= metrics.height {
-                        continue;
-                    }
-                    let weight = if (1..=2).contains(&sx) && (1..=2).contains(&sy) {
-                        2
-                    } else {
-                        1
-                    };
-                    sum += u32::from(high[hy * metrics.width + hx]) * weight;
-                    weights += weight;
-                }
-            }
-            down[y * down_width + x] = (sum / weights.max(1)).min(255) as u8;
-        }
-    }
-    let raw_ymin = (metrics.ymin as f32 / scale as f32).floor() as i32;
-    let (height, down, ymin) = vertical_resample(
-        down_width,
-        down_height,
-        down,
-        raw_ymin,
-        glyph.vertical_scale,
-    );
-    let (width, mask) =
-        horizontal_resample(down_width, height, &down, glyph.horizontal_scale);
-    RasterGlyph {
-        width,
-        height,
-        xmin: ((metrics.xmin as f32 / scale as f32) * glyph.horizontal_scale).floor()
-            as i32,
-        ymin,
-        mask,
-    }
-}
-fn raster_glyph_scaled(
-    font: &Font,
-    glyph: PendingGlyph,
-    anti: bool,
-    scale: f32,
-) -> RasterGlyph {
-    let (metrics, mut mask) = font.rasterize(glyph.ch, glyph.size * scale);
-    if !anti {
-        threshold_mask(&mut mask);
-    }
-    let (height, mask, ymin) = vertical_resample(
+    let fx = glyph.horizontal_scale.max(0.01) / supersample;
+    let fy = glyph.vertical_scale.max(0.01) / supersample;
+    let mut out = resample_mask_area(
         metrics.width,
         metrics.height,
-        mask,
-        metrics.ymin,
-        glyph.vertical_scale,
+        metrics.xmin as f32,
+        metrics.ymin as f32,
+        &high,
+        fx,
+        fy,
     );
-    let (width, mask) =
-        horizontal_resample(metrics.width, height, &mask, glyph.horizontal_scale);
-    RasterGlyph {
-        width,
-        height,
-        xmin: (metrics.xmin as f32 * glyph.horizontal_scale).floor() as i32,
-        ymin,
-        mask,
+    if !anti {
+        let min_scale = glyph.horizontal_scale.min(glyph.vertical_scale).clamp(0.5, 1.0);
+        let cutoff = (128.0 * min_scale).round().clamp(48.0, 128.0) as u8;
+        threshold_mask_with_cutoff(&mut out.mask, cutoff);
     }
+    out
 }
-fn vertical_resample(
-    width: usize,
-    height: usize,
-    mask: Vec<u8>,
-    ymin: i32,
-    scale: f32,
-) -> (usize, Vec<u8>, i32) {
-    if width == 0 || height == 0 || scale >= 0.999 {
-        return (height, mask, ymin);
+/// 从高分辨率遮罩一次性做精确二维面积平均重采样到目标宽高，
+/// 保留亚像素偏移（xmin/ymin），避免二次最近邻抽列/抽行导致的断笔与粗细不均。
+fn resample_mask_area(
+    src_w: usize,
+    src_h: usize,
+    src_xmin: f32,
+    src_ymin: f32,
+    src: &[u8],
+    fx: f32,
+    fy: f32,
+) -> RasterGlyph {
+    if src_w == 0 || src_h == 0 || fx <= 0.0 || fy <= 0.0 {
+        return RasterGlyph {
+            width: 0,
+            height: 0,
+            xmin: 0,
+            ymin: 0,
+            mask: Vec::new(),
+        };
     }
-    let scale = scale.max(0.01);
-    let out_height = ((height as f32 * scale).round() as usize).max(1);
-    let mut out = vec![0u8; width * out_height];
-    for y in 0..out_height {
-        let source = (((y as f32 + 0.5) / scale) as isize)
-            .clamp(0, height as isize - 1) as usize;
-        out[y * width..(y + 1) * width]
-            .copy_from_slice(&mask[source * width..(source + 1) * width]);
+    let x0_f = src_xmin * fx;
+    let x1_f = (src_xmin + src_w as f32) * fx;
+    let y0_f = src_ymin * fy;
+    let y1_f = (src_ymin + src_h as f32) * fy;
+    let out_xmin = x0_f.floor() as i32;
+    let out_xmax = x1_f.ceil() as i32;
+    let out_ymin = y0_f.floor() as i32;
+    let out_ymax = y1_f.ceil() as i32;
+    let out_w = (out_xmax - out_xmin).max(1) as usize;
+    let out_h = (out_ymax - out_ymin).max(1) as usize;
+
+    // 1. 水平一维面积平均：src_w × src_h -> out_w × src_h
+    let mut x_spans = Vec::with_capacity(out_w);
+    for ox in 0..out_w {
+        let sx0 = ((out_xmin + ox as i32) as f32 / fx) - src_xmin;
+        let sx1 = ((out_xmin + ox as i32 + 1) as f32 / fx) - src_xmin;
+        let inv_span = 1.0 / (sx1 - sx0).max(1e-6);
+        let cx0 = sx0.max(0.0);
+        let cx1 = sx1.min(src_w as f32);
+        x_spans.push((cx0, cx1, inv_span));
     }
-    let top = ((ymin + height as i32) as f32 * scale).round() as i32;
-    (out_height, out, top - out_height as i32)
-}
-fn horizontal_resample(
-    width: usize,
-    height: usize,
-    mask: &[u8],
-    scale: f32,
-) -> (usize, Vec<u8>) {
-    if width == 0 || height == 0 || (scale - 1.0).abs() < 0.001 {
-        return (width, mask.to_vec());
-    }
-    let out_width = ((width as f32 * scale).ceil() as usize).max(1);
-    let mut out = vec![0u8; out_width * height];
-    for y in 0..height {
-        for x in 0..out_width {
-            let source_x = ((x as f32 / scale).floor() as usize).min(width - 1);
-            out[y * out_width + x] = mask[y * width + source_x];
+    let mut horiz = vec![0.0f32; out_w * src_h];
+    for sy in 0..src_h {
+        let src_row = &src[sy * src_w..(sy + 1) * src_w];
+        let dst_row = &mut horiz[sy * out_w..(sy + 1) * out_w];
+        for (ox, &(cx0, cx1, inv_span)) in x_spans.iter().enumerate() {
+            if cx1 <= cx0 {
+                continue;
+            }
+            let first = cx0.floor() as usize;
+            let last = (cx1.ceil() as usize).min(src_w);
+            let mut acc = 0.0f32;
+            for ix in first..last {
+                let left = (ix as f32).max(cx0);
+                let right = ((ix + 1) as f32).min(cx1);
+                let weight = (right - left).max(0.0);
+                acc += f32::from(src_row[ix]) * weight;
+            }
+            dst_row[ox] = acc * inv_span;
         }
     }
-    (out_width, out)
+
+    // 2. 垂直一维面积平均：out_w × src_h -> out_w × out_h
+    let mut out = vec![0u8; out_w * out_h];
+    for oy in 0..out_h {
+        let sy0 = (y1_f - (out_ymax - oy as i32) as f32) / fy;
+        let sy1 = (y1_f - (out_ymax - oy as i32 - 1) as f32) / fy;
+        let inv_span = 1.0 / (sy1 - sy0).max(1e-6);
+        let cy0 = sy0.max(0.0);
+        let cy1 = sy1.min(src_h as f32);
+        if cy1 <= cy0 {
+            continue;
+        }
+        let first = cy0.floor() as usize;
+        let last = (cy1.ceil() as usize).min(src_h);
+        let dst_row = &mut out[oy * out_w..(oy + 1) * out_w];
+        for ox in 0..out_w {
+            let mut acc = 0.0f32;
+            for iy in first..last {
+                let top = (iy as f32).max(cy0);
+                let bottom = ((iy + 1) as f32).min(cy1);
+                let weight = (bottom - top).max(0.0);
+                acc += horiz[iy * out_w + ox] * weight;
+            }
+            dst_row[ox] = (acc * inv_span).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    RasterGlyph {
+        width: out_w,
+        height: out_h,
+        xmin: out_xmin,
+        ymin: out_ymin,
+        mask: out,
+    }
 }
-fn threshold_mask(mask: &mut [u8]) {
+fn threshold_mask_with_cutoff(mask: &mut [u8], cutoff: u8) {
     for sample in mask {
-        *sample = if *sample >= 128 { 255 } else { 0 };
+        *sample = if *sample >= cutoff { 255 } else { 0 };
     }
 }
 fn dilate_mask(mask: &mut [u8], width: usize, height: usize) {
@@ -2240,6 +2400,7 @@ mod tests {
             background: -1,
             pseudo_bold: false,
             page_index: 0,
+            script: FontScript::Japanese,
         };
         assert!(!renderer.dilate_for(&glyph));
         renderer.set_font_weight(599);
@@ -2303,6 +2464,138 @@ mod tests {
         assert!(!had_errors, "decoded had replacement errors: {decoded:?}");
         assert!(!decoded.contains('\u{FFFD}'), "decoded contained U+FFFD: {decoded:?}");
         assert_eq!(decoded, "「－ポ \u{3000}");
+    }
+
+    #[test]
+    fn area_resample_preserves_vertical_stems_and_conserves_coverage() {
+        // 合成 4 倍高分辨率遮罩：宽 40、高 40，含两道 4px 宽（等效 1px 逻辑竖笔）的竖线
+        let src_w = 40usize;
+        let src_h = 40usize;
+        let mut src = vec![0u8; src_w * src_h];
+        for y in 4..36 {
+            for x in 4..8 {
+                src[y * src_w + x] = 255;
+            }
+            for x in 28..32 {
+                src[y * src_w + x] = 255;
+            }
+        }
+        let src_sum: f64 = src.iter().map(|&v| f64::from(v)).sum();
+
+        for &h_scale in &[0.5f32, 0.69, 0.85, 0.9, 1.0, 1.35, 2.0] {
+            for &v_scale in &[0.65f32, 0.89, 1.0, 1.5] {
+                let fx = h_scale / 4.0;
+                let fy = v_scale / 4.0;
+                let raster = resample_mask_area(src_w, src_h, 3.0, -2.0, &src, fx, fy);
+                assert!(raster.width > 0 && raster.height > 0);
+
+                // 1. 总覆盖量近似守恒：sum(out) ≈ sum(src) * fx * fy
+                let out_sum: f64 = raster.mask.iter().map(|&v| f64::from(v)).sum();
+                let expected_sum = src_sum * f64::from(fx) * f64::from(fy);
+                let rel_err = (out_sum - expected_sum).abs() / expected_sum.max(1.0);
+                assert!(
+                    rel_err < 0.03,
+                    "coverage drift at h={h_scale} v={v_scale}: out={out_sum} expected={expected_sum}"
+                );
+
+                // 2. 两道竖笔在任意缩放系数下都不得丢笔（左右半区中行均存在非零像素）
+                let mid_y = raster.height / 2;
+                let mid_row = &raster.mask[mid_y * raster.width..(mid_y + 1) * raster.width];
+                let split = raster.width / 2;
+                let left_peak = mid_row[..split].iter().copied().max().unwrap_or(0);
+                let right_peak = mid_row[split..].iter().copied().max().unwrap_or(0);
+                // 0.5 缩放且跨像素边界（1:3 分摊）时，单像素峰值为 3/8*255 ≈ 96
+                assert!(
+                    left_peak >= 80 && right_peak >= 80,
+                    "dropped vertical stem at h={h_scale} v={v_scale}: left={left_peak} right={right_peak}"
+                );
+
+                // 3. anti=false 阈值化后两道竖笔同样保留
+                let mut hard = raster.mask.clone();
+                let min_scale = h_scale.min(v_scale).clamp(0.5, 1.0);
+                let cutoff = (128.0 * min_scale).round().clamp(48.0, 128.0) as u8;
+                threshold_mask_with_cutoff(&mut hard, cutoff);
+                let hard_row = &hard[mid_y * raster.width..(mid_y + 1) * raster.width];
+                assert!(
+                    hard_row[..split].contains(&255) && hard_row[split..].contains(&255),
+                    "anti=false dropped vertical stem at h={h_scale} v={v_scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn script_preference_selects_jp_sc_with_fallback_and_isolated_cache() {
+        let sc = crate::fontpatch::test_support::minimal_ttf(&['A', 'B', 'C']);
+        let jp = crate::fontpatch::test_support::minimal_ttf(&['A', 'B', 'D']);
+        let mut renderer =
+            TextRenderer::from_ordered_font_bytes(vec![sc, jp], false).unwrap();
+        renderer.set_script_font_indices(Some(0), Some(1));
+
+        // 共有字符按来源选择主字体
+        assert_eq!(renderer.font_index_for('A', FontScript::SimplifiedChinese), Some(0));
+        assert_eq!(renderer.font_index_for('A', FontScript::Japanese), Some(1));
+        // 缺字时互为回退（D 仅在 JP、C 仅在 SC）
+        assert_eq!(renderer.font_index_for('D', FontScript::SimplifiedChinese), Some(1));
+        assert_eq!(renderer.font_index_for('C', FontScript::Japanese), Some(0));
+
+        // 缓存键包含 font 索引，同字符在 SC 与 JP 下不会串缓存
+        let glyph_sc = PendingGlyph {
+            ch: 'A',
+            x: 0,
+            y: 0,
+            size: 20.0,
+            horizontal_scale: 1.0,
+            vertical_scale: 1.0,
+            advance: 10,
+            foreground: 0x00FF_FFFF,
+            background: -1,
+            pseudo_bold: false,
+            page_index: 0,
+            script: FontScript::SimplifiedChinese,
+        };
+        let glyph_jp = PendingGlyph {
+            script: FontScript::Japanese,
+            ..glyph_sc
+        };
+        let _ = renderer.cached_raster(0, &glyph_sc, 1.0);
+        let _ = renderer.cached_raster(1, &glyph_jp, 1.0);
+        assert_eq!(renderer.glyph_cache.len(), 2);
+
+        // 补丁/用户字体前置后始终最优先，且内置索引自动顺移
+        let patch = crate::fontpatch::test_support::minimal_ttf(&['B']);
+        renderer.prepend_font_bytes(patch).unwrap();
+        assert_eq!(renderer.font_index_for('B', FontScript::Japanese), Some(0));
+        assert_eq!(renderer.font_index_for('B', FontScript::SimplifiedChinese), Some(0));
+        assert_eq!(renderer.font_index_for('A', FontScript::SimplifiedChinese), Some(1));
+        assert_eq!(renderer.font_index_for('A', FontScript::Japanese), Some(2));
+        assert_eq!(renderer.font_index_for('D', FontScript::SimplifiedChinese), Some(2));
+        assert_eq!(renderer.font_index_for('C', FontScript::Japanese), Some(1));
+    }
+
+    #[test]
+    fn consume_line_and_localized_line_tag_script_without_changing_layout() {
+        let mut renderer = TextRenderer::disabled();
+        renderer.configure(1, 20, 30, 200, 200);
+        renderer.consume_line(&[0x82, 0xA0, b'A']);
+        renderer.consume_localized_line(&[
+            crate::patch::LocalizedToken::Text("中B".to_string()),
+        ]);
+        let actual: Vec<(char, i32, i32, i32, FontScript)> = renderer
+            .dialogue
+            .pending
+            .iter()
+            .map(|g| (g.ch, g.x, g.y, g.advance, g.script))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ('あ', 20, 30, 24, FontScript::Japanese),
+                ('A', 44, 30, 12, FontScript::Japanese),
+                ('中', 56, 30, 24, FontScript::SimplifiedChinese),
+                ('B', 80, 30, 12, FontScript::SimplifiedChinese),
+            ]
+        );
     }
 }
 

@@ -584,6 +584,9 @@ pub fn android_main(android: AndroidApp) {
         let font_path = java.field("fontPath")?;
         let font = (!font_path.trim().is_empty())
             .then(|| PathBuf::from(font_path.trim()));
+        let jp_font_path = java.field("jpFontPath").unwrap_or_default();
+        let jp_font = (!jp_font_path.trim().is_empty())
+            .then(|| PathBuf::from(jp_font_path.trim()));
         let presentation = patch
             .as_ref()
             .map(|patch| patch.presentation())
@@ -619,8 +622,13 @@ pub fn android_main(android: AndroidApp) {
                 .unwrap_or_else(|| "<none>".to_owned()),
             language.as_str(),
         );
-        let mut host =
-            EngineHost::with_profile(vfs, font.as_deref(), patch, &game_profile)?;
+        let mut host = EngineHost::with_profile_and_script_fonts(
+            vfs,
+            font.as_deref(),
+            jp_font.as_deref(),
+            patch,
+            &game_profile,
+        )?;
         log::info!("[PATCH] host_ready_ms={}", started.elapsed().as_millis());
         host.set_save_dir(save_dir.clone());
         if let Some(dir) = sidecar_dir {

@@ -8,7 +8,7 @@ import android.view.WindowManager;
 
 public final class MajiroActivity extends NativeActivity {
     // Read by the native thread after NativeActivity.onCreate starts it.
-    public String gameDir, saveDir, sidecarDir, language, fontPath, gameProfile, settingsJson;
+    public String gameDir, saveDir, sidecarDir, language, fontPath, jpFontPath, gameProfile, settingsJson;
     private Context hostUi;
     private volatile int back;
     @Override public void onCreate(Bundle state) {
@@ -16,6 +16,7 @@ public final class MajiroActivity extends NativeActivity {
         sidecarDir=getIntent().getStringExtra("sidecarDir"); if(sidecarDir==null) sidecarDir="";
         language=getIntent().getStringExtra("language"); if(language==null) language="auto";
         fontPath=getIntent().getStringExtra("fontPath");
+        jpFontPath=getIntent().getStringExtra("jpFontPath"); if(jpFontPath==null) jpFontPath="";
         gameProfile=getIntent().getStringExtra("gameProfile"); if(gameProfile==null) gameProfile="auto";
         settingsJson=getIntent().getStringExtra("settingsJson"); if(settingsJson==null) settingsJson="{}";
         hostUi=MajiroHostUi.localized(this, getIntent().getStringExtra("hostLocale"));

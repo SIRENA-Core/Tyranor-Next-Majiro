@@ -474,6 +474,34 @@ impl EngineHost {
         }
         Ok(Self::new_with_text(vfs, text_renderer, patch, profile))
     }
+    pub fn with_profile_and_script_fonts(
+        vfs: Vfs,
+        sc_font_path: Option<&Path>,
+        jp_font_path: Option<&Path>,
+        patch: Option<PatchBundle>,
+        profile: &crate::profile::GameProfile,
+    ) -> Result<Self, String> {
+        let mut priority_fonts = patch
+            .as_ref()
+            .map(PatchBundle::font_paths)
+            .unwrap_or_default()
+            .to_vec();
+        if let Some(game_font) = vfs
+            .find_path("font.ttf")
+            .or_else(|| vfs.find_path("font.ttc"))
+        {
+            priority_fonts.push(game_font);
+        }
+        let text_renderer = TextRenderer::load_with_script_fonts(
+            sc_font_path,
+            jp_font_path,
+            &priority_fonts,
+        )?;
+        if let Some(path) = text_renderer.font_source() {
+            eprintln!("[FONT] using {}", path.display());
+        }
+        Ok(Self::new_with_text(vfs, text_renderer, patch, profile))
+    }
     pub fn with_profile_and_font_bytes(
         vfs: Vfs,
         font_bytes: Option<Vec<u8>>,
