@@ -1,7 +1,6 @@
 use super::*;
 use super::pixel_ops;
 use crate::SystemTime;
-use encoding_rs::SHIFT_JIS;
 use formats::save::{
     patch_sav_description_with_layout, read_mss, read_readmarks, read_sav_meta_with_layout,
     read_sav_with_layout, write_mss, write_readmarks, write_sav_with_layout, MssFile,
@@ -41,7 +40,7 @@ impl EngineHost {
         self.save_last_command_active = true;
         let name = self.save_slot_name(slot);
         let mut save = save.clone();
-        self.prepare_sav_for_disk(&mut save);
+        let sidecar = save_encoding::prepare_sav_for_disk(&mut save, self.is_localized_zh());
         save.thumbnail = self.save_thumbnail.clone();
         if let Some(thumbnail) = &save.thumbnail {
             save.header.thumb_w = thumbnail.width;
@@ -57,6 +56,8 @@ impl EngineHost {
                 return false;
             }
         };
+        // 先原子写入私有侧车，再原子替换存档文件，避免中途强退导致新档缺少侧车。
+        save_encoding::write_sidecar(self.sidecar_dir.as_deref(), &bytes, &sidecar);
         if let Err(error) = self.storage.write(&name, &bytes) {
             eprintln!("[SAVE] failed to write {}: {}", name, error);
             return false;
@@ -69,7 +70,7 @@ impl EngineHost {
     }
     pub(super) fn save_write_system_impl(&mut self, system: &MssFile) -> bool {
         let mut system = system.clone();
-        transcode_ser_values_for_write(&mut system.values, self.is_localized_zh());
+        let sidecar = save_encoding::prepare_mss_for_disk(&mut system, self.is_localized_zh());
         if let Ok(Some(bytes)) = self.storage.read(SYSTEM_MSS) {
             if let Ok(existing) = read_mss(&bytes) {
                 system.header_tail = existing.header_tail;
@@ -85,6 +86,7 @@ impl EngineHost {
                 return false;
             }
         };
+        save_encoding::write_sidecar(self.sidecar_dir.as_deref(), &system_bytes, &sidecar);
         if let Err(error) = self.storage.write(SYSTEM_MSS, &system_bytes) {
             eprintln!("[SAVE] failed to write {}: {}", SYSTEM_MSS, error);
             return false;
@@ -242,10 +244,15 @@ impl EngineHost {
             }
         };
         let layout = self.sav_layout_for_bytes(&bytes);
+        let sidecar = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes);
         match read_sav_with_layout(&bytes, &layout) {
             Ok(mut save) => {
-                self.normalize_sav_from_disk(&mut save);
-                self.save_description = nul_trim(&save.header.description).to_vec();
+                save_encoding::restore_sav_from_disk(
+                    &mut save,
+                    sidecar.as_ref(),
+                    self.is_localized_zh(),
+                );
+                self.save_description = save_encoding::nul_trim(&save.header.description).to_vec();
                 self.save_thumbnail = save.thumbnail.clone();
                 Some(save)
             }
@@ -264,11 +271,14 @@ impl EngineHost {
                 return None;
             }
         };
+        let sidecar = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes);
         match read_mss(&bytes) {
             Ok(mut system) => {
-                if self.is_localized_zh() {
-                    transcode_ser_values_for_read(&mut system.values, true);
-                }
+                save_encoding::restore_mss_from_disk(
+                    &mut system,
+                    sidecar.as_ref(),
+                    self.is_localized_zh(),
+                );
                 self.merge_picture_hashes(&system);
                 Some(system)
             }
@@ -298,14 +308,19 @@ impl EngineHost {
                 return;
             }
         };
+        let old_sidecar = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes);
         let localized = self.localize_save_description_impl(title);
-        let disk_desc = encode_pc_description_slice(&localized, self.is_localized_zh());
+        let (disk_desc, orig_utf8_desc) =
+            save_encoding::encode_pc_description_slice(&localized, self.is_localized_zh());
         let layout = self.sav_layout_for_bytes(&bytes);
         if let Err(error) = patch_sav_description_with_layout(&mut bytes, &disk_desc, &layout)
         {
             eprintln!("[SAVE] rejected title patch {}: {}", name, error);
             return;
         }
+        let mut next_sidecar = old_sidecar.unwrap_or_default();
+        next_sidecar.description = orig_utf8_desc;
+        save_encoding::write_sidecar(self.sidecar_dir.as_deref(), &bytes, &next_sidecar);
         if let Err(error) = self.storage.write(&name, &bytes) {
             eprintln!("[SAVE] failed to patch {}: {}", name, error);
         }
@@ -333,20 +348,36 @@ impl EngineHost {
     }
     pub(super) fn save_read_meta_impl(&mut self, slot: i64) -> String {
         let name = self.save_slot_name(slot);
-        self.storage
-            .read(&name)
-            .ok()
-            .flatten()
-            .and_then(|bytes| {
-                let layout = self.sav_layout_for_bytes(&bytes);
-                read_sav_meta_with_layout(&bytes, &layout).ok()
-            })
-            .map(|(header, _)| {
-                let text = self.description_text(&header.description);
-                self.remember_save_description_bytes(&text);
-                text
-            })
-            .unwrap_or_default()
+        let Some(bytes) = self.storage.read(&name).ok().flatten() else {
+            return String::new();
+        };
+        let layout = self.sav_layout_for_bytes(&bytes);
+        let Ok((header, _)) = read_sav_meta_with_layout(&bytes, &layout) else {
+            return String::new();
+        };
+        let text = if let Some(orig) = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes)
+            .and_then(|sc| sc.description)
+        {
+            save_encoding::decode_save_text(&orig, self.is_localized_zh(), None)
+        } else {
+            let desc_raw = save_encoding::nul_trim(&header.description);
+            let bias = if crate::text::unicode_override_text(desc_raw).is_none()
+                && matches!(
+                    save_encoding::classify_non_utf8(desc_raw),
+                    save_encoding::TextEncodingGuess::Ambiguous
+                        | save_encoding::TextEncodingGuess::GbkWeak
+                )
+            {
+                read_sav_with_layout(&bytes, &layout)
+                    .ok()
+                    .and_then(|sav| save_encoding::compute_save_gbk_bias(&sav))
+            } else {
+                None
+            };
+            save_encoding::decode_save_text(&header.description, self.is_localized_zh(), bias)
+        };
+        self.remember_save_description_bytes(&text);
+        text
     }
     pub(super) fn save_get_timestamp_impl(&mut self, slot: i64) -> String {
         let name = self.save_slot_name(slot);
@@ -374,29 +405,16 @@ impl EngineHost {
         text
     }
     pub(super) fn is_localized_zh(&self) -> bool {
-        self.patch.is_some() || self.vfs.overlay.is_some()
-    }
-    pub(super) fn prepare_sav_for_disk(&self, save: &mut SavFile) {
-        let use_gbk = self.is_localized_zh();
-        save.header.description = encode_pc_description(&save.header.description, use_gbk);
-        save.header.text_state_blob =
-            transcode_history_buf_for_write(&save.header.text_state_blob, use_gbk);
-        transcode_ser_values_for_write(&mut save.globals, use_gbk);
-        transcode_ser_values_for_write(&mut save.thread_globals, use_gbk);
-        transcode_ser_values_for_write(&mut save.locals, use_gbk);
-    }
-    pub(super) fn normalize_sav_from_disk(&self, save: &mut SavFile) {
-        if !self.is_localized_zh() {
-            return;
+        if self.vfs.overlay.is_some() {
+            return true;
         }
-        save.header.text_state_blob =
-            transcode_history_buf_for_read(&save.header.text_state_blob, true);
-        transcode_ser_values_for_read(&mut save.globals, true);
-        transcode_ser_values_for_read(&mut save.thread_globals, true);
-        transcode_ser_values_for_read(&mut save.locals, true);
+        self.patch
+            .as_ref()
+            .and_then(|patch| patch.locale())
+            .is_some_and(save_encoding::is_zh_gbk_locale)
     }
     pub(super) fn description_text(&self, raw: &[u8]) -> String {
-        decode_save_text(raw, self.is_localized_zh())
+        save_encoding::decode_save_text(raw, self.is_localized_zh(), None)
     }
     pub(super) fn remember_save_description_bytes(&mut self, text: &str) {
         self.last_save_meta_bytes = vm::Value::string_text(text)
@@ -715,288 +733,7 @@ impl EngineHost {
     }
 }
 fn nul_trim(bytes: &[u8]) -> &[u8] {
-    bytes.split(|byte| *byte == 0).next().unwrap_or(bytes)
-}
-fn decode_sjis(bytes: &[u8]) -> String {
-    SHIFT_JIS.decode(bytes).0.into_owned()
-}
-/// 将 UTF-8 文本编码为 PC 兼容单/双字节编码（中文汉化用 GBK，原版/日文用 CP932）。
-/// 不可编码字符以 ASCII `?` 替换，不产生 `&#...;` HTML 实体，也不包含嵌入 NUL。
-fn encode_pc_text(text: &str, use_gbk: bool) -> Vec<u8> {
-    let encoding = if use_gbk { encoding_rs::GBK } else { SHIFT_JIS };
-    let mut out = Vec::with_capacity(text.len());
-    let mut ch_buf = [0u8; 4];
-    for ch in text.chars() {
-        if ch == '\0' {
-            continue;
-        }
-        if ch.is_ascii() {
-            out.push(ch as u8);
-            continue;
-        }
-        let s = ch.encode_utf8(&mut ch_buf);
-        let (encoded, _, had_unmappable) = encoding.encode(s);
-        if had_unmappable {
-            out.push(b'?');
-        } else {
-            out.extend_from_slice(&encoded);
-        }
-    }
-    out
-}
-fn encode_pc_description_slice(raw: &[u8], use_gbk: bool) -> Vec<u8> {
-    let trimmed = nul_trim(raw);
-    if let Some(text) = crate::text::unicode_override_text(trimmed) {
-        let encoding = if use_gbk { encoding_rs::GBK } else { SHIFT_JIS };
-        let mut out = Vec::with_capacity(127);
-        let mut ch_buf = [0u8; 4];
-        for ch in text.chars() {
-            if ch == '\0' {
-                continue;
-            }
-            if ch.is_ascii() {
-                if out.len() + 1 > 127 {
-                    break;
-                }
-                out.push(ch as u8);
-                continue;
-            }
-            let s = ch.encode_utf8(&mut ch_buf);
-            let (encoded, _, had_unmappable) = encoding.encode(s);
-            let piece: &[u8] = if had_unmappable { b"?" } else { &encoded };
-            if out.len() + piece.len() > 127 {
-                break;
-            }
-            out.extend_from_slice(piece);
-        }
-        return out;
-    }
-    trimmed[..trimmed.len().min(127)].to_vec()
-}
-fn encode_pc_description(raw: &[u8; 128], use_gbk: bool) -> [u8; 128] {
-    let encoded = encode_pc_description_slice(raw, use_gbk);
-    let mut out = [0u8; 128];
-    let len = encoded.len().min(127);
-    out[..len].copy_from_slice(&encoded[..len]);
-    out
-}
-/// 区分 GBK 简体中文与 CP932 日文：仅当字节流能严格按 GBK 解码、包含 GB2312 双字节区
-/// （`0xA1..=0xF7` + `0xA1..=0xFE`）且不含 Shift-JIS 假名/标点前导字节（`0x81..=0x9F`）时
-/// 判定为 GBK，避免误把含假名或 Shift-JIS 脚本名的变量转码。
-fn looks_like_gbk_over_sjis(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.is_ascii() {
-        return false;
-    }
-    if encoding_rs::GBK
-        .decode_without_bom_handling_and_without_replacement(bytes)
-        .is_none()
-    {
-        return false;
-    }
-    let mut gb2312_pairs = 0usize;
-    let mut sjis_low_lead_pairs = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
-            i += 1;
-            continue;
-        }
-        let Some(&next) = bytes.get(i + 1) else {
-            return false;
-        };
-        if (0x81..=0x9F).contains(&b) {
-            sjis_low_lead_pairs += 1;
-        } else if (0xA1..=0xF7).contains(&b) && (0xA1..=0xFE).contains(&next) {
-            gb2312_pairs += 1;
-        }
-        i += 2;
-    }
-    gb2312_pairs > 0 && sjis_low_lead_pairs == 0
-}
-fn decode_save_text(raw: &[u8], prefer_gbk: bool) -> String {
-    let raw = nul_trim(raw);
-    if let Some(text) = crate::text::unicode_override_text(raw) {
-        return text.to_owned();
-    }
-    if prefer_gbk && looks_like_gbk_over_sjis(raw) {
-        if let Some(decoded) =
-            encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(raw)
-        {
-            return decoded.into_owned();
-        }
-    }
-    decode_sjis(raw)
-}
-/// 解析 40,000 字节右对齐反向链表 `history_buf`（`[payload][0x00][u16_le(total)]`），
-/// 转换每条记录后以完全相同的定长结构重建。若不含需转码记录或格式不符则原样返回。
-fn map_history_buf<F>(blob: &[u8], mut transform: F) -> Vec<u8>
-where
-    F: FnMut(&[u8]) -> Option<Vec<u8>>,
-{
-    if blob.len() < 3 {
-        return blob.to_vec();
-    }
-    let mut records: Vec<Vec<u8>> = Vec::new();
-    let mut any_changed = false;
-    let mut cursor = blob.len();
-    while cursor >= 3 {
-        let total = u16::from_le_bytes([blob[cursor - 2], blob[cursor - 1]]) as usize;
-        if total == 0 {
-            break;
-        }
-        if total < 3 || total > cursor || blob[cursor - 3] != 0 {
-            return blob.to_vec();
-        }
-        let payload = &blob[cursor - total..cursor - 3];
-        if let Some(mapped) = transform(payload) {
-            any_changed = true;
-            records.push(mapped);
-        } else {
-            records.push(payload.to_vec());
-        }
-        cursor -= total;
-    }
-    if !any_changed {
-        return blob.to_vec();
-    }
-    records.reverse();
-    let mut rebuilt = vec![0u8; blob.len()];
-    for payload in records {
-        let trimmed = nul_trim(&payload);
-        let total = trimmed.len().saturating_add(3);
-        if total > rebuilt.len() || total > usize::from(u16::MAX) {
-            continue;
-        }
-        let keep = rebuilt.len() - total;
-        rebuilt.copy_within(total.., 0);
-        rebuilt[keep..keep + trimmed.len()].copy_from_slice(trimmed);
-        rebuilt[keep + trimmed.len()] = 0;
-        let end = rebuilt.len();
-        rebuilt[end - 2..].copy_from_slice(&(total as u16).to_le_bytes());
-    }
-    rebuilt
-}
-fn transcode_history_buf_for_write(blob: &[u8], use_gbk: bool) -> Vec<u8> {
-    map_history_buf(blob, |payload| {
-        crate::text::unicode_override_text(payload).map(|text| encode_pc_text(text, use_gbk))
-    })
-}
-fn transcode_history_buf_for_read(blob: &[u8], prefer_gbk: bool) -> Vec<u8> {
-    if !prefer_gbk {
-        return blob.to_vec();
-    }
-    map_history_buf(blob, |payload| {
-        if crate::text::unicode_override_text(payload).is_some()
-            || !looks_like_gbk_over_sjis(payload)
-        {
-            return None;
-        }
-        encoding_rs::GBK
-            .decode_without_bom_handling_and_without_replacement(payload)
-            .map(|decoded| decoded.into_owned().into_bytes())
-    })
-}
-fn transcode_ser_values_for_write(values: &mut [formats::save::SerValue], use_gbk: bool) {
-    use formats::save::{ComplexPayload, SerValue};
-    for value in values.iter_mut() {
-        match value {
-            SerValue::String(bytes) => {
-                if let Some(text) = crate::text::unicode_override_text(bytes) {
-                    let mut encoded = encode_pc_text(text, use_gbk);
-                    if bytes.ends_with(&[0]) {
-                        encoded.push(0);
-                    }
-                    *bytes = Arc::from(encoded);
-                }
-            }
-            SerValue::Complex(complex) => {
-                let any_utf8 = complex
-                    .entries
-                    .iter()
-                    .flatten()
-                    .any(|entry| crate::text::unicode_override_text(entry).is_some());
-                if any_utf8 {
-                    let entries = complex
-                        .entries
-                        .iter()
-                        .map(|opt| {
-                            opt.as_ref().map(|entry| {
-                                if let Some(text) = crate::text::unicode_override_text(entry) {
-                                    let mut encoded = encode_pc_text(text, use_gbk);
-                                    if entry.ends_with(&[0]) {
-                                        encoded.push(0);
-                                    }
-                                    Arc::from(encoded)
-                                } else {
-                                    Arc::clone(entry)
-                                }
-                            })
-                        })
-                        .collect();
-                    *complex = Arc::new(ComplexPayload {
-                        dims: complex.dims,
-                        entries,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-}
-fn transcode_ser_values_for_read(values: &mut [formats::save::SerValue], prefer_gbk: bool) {
-    use formats::save::{ComplexPayload, SerValue};
-    if !prefer_gbk {
-        return;
-    }
-    let decode_entry = |bytes: &[u8]| -> Option<Arc<[u8]>> {
-        let trimmed = nul_trim(bytes);
-        if crate::text::unicode_override_text(trimmed).is_some()
-            || !looks_like_gbk_over_sjis(trimmed)
-        {
-            return None;
-        }
-        let decoded = encoding_rs::GBK
-            .decode_without_bom_handling_and_without_replacement(trimmed)?;
-        let mut out = decoded.into_owned().into_bytes();
-        if bytes.ends_with(&[0]) {
-            out.push(0);
-        }
-        Some(Arc::from(out))
-    };
-    for value in values.iter_mut() {
-        match value {
-            SerValue::String(bytes) => {
-                if let Some(decoded) = decode_entry(bytes) {
-                    *bytes = decoded;
-                }
-            }
-            SerValue::Complex(complex) => {
-                let mut changed = false;
-                let entries: Vec<Option<Arc<[u8]>>> = complex
-                    .entries
-                    .iter()
-                    .map(|opt| {
-                        opt.as_ref().map(|entry| {
-                            if let Some(decoded) = decode_entry(entry) {
-                                changed = true;
-                                decoded
-                            } else {
-                                Arc::clone(entry)
-                            }
-                        })
-                    })
-                    .collect();
-                if changed {
-                    *complex = Arc::new(ComplexPayload {
-                        dims: complex.dims,
-                        entries,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
+    save_encoding::nul_trim(bytes)
 }
 fn format_last_write_time(modified: SystemTime) -> Option<String> {
     crate::platform_services::format_save_last_write_time(modified)
@@ -1007,6 +744,7 @@ const READMARK_MSS: &str = "majiro_readmark.mss";
 mod tests {
     use super::*;
     use crate::storage::MemoryStore;
+    use encoding_rs::SHIFT_JIS;
     use formats::save::{SavFile, SavHeader, SerValue};
 
     fn test_host() -> EngineHost {
@@ -1297,87 +1035,279 @@ mod tests {
         assert_eq!(get_pixel(&host, page, 2, 0), [22, 2, 2, 255]);
     }
 
+    fn push_history_rec(buf: &mut [u8], payload: &[u8]) {
+        let total = payload.len() + 3;
+        let keep = buf.len() - total;
+        buf.copy_within(total.., 0);
+        buf[keep..keep + payload.len()].copy_from_slice(payload);
+        buf[keep + payload.len()] = 0;
+        let end = buf.len();
+        buf[end - 2..].copy_from_slice(&(total as u16).to_le_bytes());
+    }
+
+    fn read_history_recs_from_end(buf: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cursor = buf.len();
+        while cursor >= 3 {
+            let total = u16::from_le_bytes([buf[cursor - 2], buf[cursor - 1]]) as usize;
+            if total == 0 || total < 3 || total > cursor || buf[cursor - 3] != 0 {
+                break;
+            }
+            out.push(buf[cursor - total..cursor - 3].to_vec());
+            cursor -= total;
+        }
+        out
+    }
+
     #[test]
-    fn pc_encoding_roundtrip_description_history_and_vars() {
-        // 1. 中文 UTF-8 说明写入 GBK（非 UTF-8、无 HTML 实体），读回一致
-        let mut raw_desc = [0u8; 128];
-        let zh_src = "序章：合成样例甲😀测试";
-        raw_desc[..zh_src.len()].copy_from_slice(zh_src.as_bytes());
-        let gbk_desc = encode_pc_description(&raw_desc, true);
-        let gbk_trimmed = nul_trim(&gbk_desc);
-        assert!(crate::text::unicode_override_text(gbk_trimmed).is_none());
-        assert!(!gbk_trimmed.windows(2).any(|w| w == b"&#"));
-        assert_eq!(decode_save_text(&gbk_desc, true), "序章：合成样例甲?测试");
-
-        // 2. 兼容此前写出的 UTF-8 旧档说明
-        assert_eq!(decode_save_text(&raw_desc, true), zh_src);
-        assert_eq!(decode_save_text(&raw_desc, false), zh_src);
-
-        // 3. CP932 日文说明在日文与中文模式下均不误判为 GBK
-        let (sjis_jp, _, _) = SHIFT_JIS.encode("「あっ…朝？」");
-        assert!(!looks_like_gbk_over_sjis(&sjis_jp));
-        assert_eq!(decode_save_text(&sjis_jp, true), "「あっ…朝？」");
-        assert_eq!(decode_save_text(&sjis_jp, false), "「あっ…朝？」");
-
-        // 4. 40,000 字节 history_buf 写入转 GBK、读回转 UTF-8，且保持定长结构
-        let mut hist = vec![0u8; 40_000];
-        let push_rec = |buf: &mut [u8], payload: &[u8]| {
-            let total = payload.len() + 3;
-            let keep = buf.len() - total;
-            buf.copy_within(total.., 0);
-            buf[keep..keep + payload.len()].copy_from_slice(payload);
-            buf[keep + payload.len()] = 0;
-            let end = buf.len();
-            buf[end - 2..].copy_from_slice(&(total as u16).to_le_bytes());
-        };
-        push_rec(&mut hist, "第一句中文对白".as_bytes());
-        push_rec(&mut hist, &sjis_jp);
-        let disk_hist = transcode_history_buf_for_write(&hist, true);
-        assert_eq!(disk_hist.len(), 40_000);
-        // 末尾记录仍是日文 CP932，前一条已转为 GBK
-        let last_total = u16::from_le_bytes([disk_hist[39_998], disk_hist[39_999]]) as usize;
-        assert_eq!(&disk_hist[40_000 - last_total..40_000 - 3], &sjis_jp[..]);
-        let prev_end = 40_000 - last_total;
-        let prev_total = u16::from_le_bytes([disk_hist[prev_end - 2], disk_hist[prev_end - 1]]) as usize;
-        let prev_payload = &disk_hist[prev_end - prev_total..prev_end - 3];
-        assert!(crate::text::unicode_override_text(prev_payload).is_none());
-        assert!(looks_like_gbk_over_sjis(prev_payload));
-        let restored_hist = transcode_history_buf_for_read(&disk_hist, true);
-        assert_eq!(restored_hist.len(), 40_000);
-        let r_last = u16::from_le_bytes([restored_hist[39_998], restored_hist[39_999]]) as usize;
-        let r_prev_end = 40_000 - r_last;
-        let r_prev_total = u16::from_le_bytes([restored_hist[r_prev_end - 2], restored_hist[r_prev_end - 1]]) as usize;
+    fn sidecar_lossless_roundtrip_and_pc_semantic_substitutions() {
         assert_eq!(
-            &restored_hist[r_prev_end - r_prev_total..r_prev_end - 3],
-            "第一句中文对白".as_bytes()
+            save_encoding::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
-        // 5. SerValue::String：中文变量往返 GBK，Shift-JIS 脚本名不被误改
-        let (sjis_script, _, _) = SHIFT_JIS.encode("●vsバトル戦.mjo");
-        let mut vals = vec![
-            SerValue::String(Arc::from("主角名称\0".as_bytes())),
-            SerValue::String(Arc::from(sjis_script.as_ref())),
-        ];
-        transcode_ser_values_for_write(&mut vals, true);
-        match &vals[0] {
-            SerValue::String(b) => {
-                assert!(b.ends_with(&[0]));
-                assert!(looks_like_gbk_over_sjis(nul_trim(b)));
+        let sidecar_root = std::env::temp_dir().join(format!(
+            "remajiro-sidecar-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&sidecar_root);
+        let store = Arc::new(MemoryStore::new());
+        let mut host = test_host();
+        host.set_save_store(store.clone());
+        host.set_sidecar_dir(sidecar_root.clone());
+
+        // 构造覆盖全部反例字符的合成存档（不含任何作品台词）
+        let desc_orig = "澪・栞〜咲良♪♥";
+        let mut header = SavHeader::new(&SavLayout::OWARUSEKAI);
+        header.description[..desc_orig.len()].copy_from_slice(desc_orig.as_bytes());
+        let (papa_sjis, _, _) = SHIFT_JIS.encode("ﾊﾟﾊﾟ");
+        for rec in [
+            "我买了個包".as_bytes(),
+            "“喆”先生".as_bytes(),
+            "冴・優花・囧〜♪♥".as_bytes(),
+            papa_sjis.as_ref(),
+        ] {
+            push_history_rec(&mut header.text_state_blob, rec);
+        }
+        let complex = formats::save::ComplexPayload {
+            dims: [2, 1, 1],
+            entries: vec![
+                Some(Arc::from("澪♪\0".as_bytes())),
+                Some(Arc::from(papa_sjis.as_ref())),
+            ],
+        };
+        let save = SavFile {
+            header,
+            thumbnail: None,
+            script_state: vec![Default::default()],
+            global_slot_heads: Vec::new(),
+            thread_slot_heads: Vec::new(),
+            local_slot_heads: Vec::new(),
+            globals: vec![
+                SerValue::String(Arc::from("咲良・栞〜♥\0".as_bytes())),
+                SerValue::Complex(Arc::new(complex)),
+            ],
+            thread_globals: vec![SerValue::String(Arc::from("冴\0".as_bytes()))],
+            locals: vec![SerValue::String(Arc::from("優花\0".as_bytes()))],
+        };
+        let sys = MssFile {
+            keys: vec![1u32],
+            values: vec![SerValue::String(Arc::from("囧・我买了個包♪\0".as_bytes()))],
+            header_tail: Vec::new(),
+        };
+
+        assert!(host.save_write_slot_impl(1, &save, &sys));
+
+        // 1. 磁盘文件为 PC 编码：无 UTF-8 残留，有语义等价替换（・→·、〜→～），无 HTML 实体
+        let disk_bytes = store.read("majiro_0001.sav").unwrap().unwrap();
+        let disk_sav = read_sav_with_layout(&disk_bytes, &SavLayout::OWARUSEKAI).unwrap();
+        let disk_desc_raw = nul_trim(&disk_sav.header.description);
+        assert!(crate::text::unicode_override_text(disk_desc_raw).is_none());
+        assert!(!disk_desc_raw.windows(2).any(|w| w == b"&#"));
+        let disk_desc_gbk = encoding_rs::GBK
+            .decode_without_bom_handling_and_without_replacement(disk_desc_raw)
+            .expect("disk desc valid GBK");
+        assert_eq!(disk_desc_gbk, "澪·栞～咲良??");
+
+        // 2. 本机读回经侧车逐字节无损还原（说明、历史、globals/thread/locals/Complex、system）
+        assert_eq!(host.save_read_meta_impl(1), desc_orig);
+        let loaded = host.save_read_slot_impl(1).expect("read slot 1");
+        assert_eq!(nul_trim(&loaded.header.description), desc_orig.as_bytes());
+        let recs = read_history_recs_from_end(&loaded.header.text_state_blob);
+        assert_eq!(recs[0], papa_sjis.as_ref());
+        assert_eq!(recs[1], "冴・優花・囧〜♪♥".as_bytes());
+        assert_eq!(recs[2], "“喆”先生".as_bytes());
+        assert_eq!(recs[3], "我买了個包".as_bytes());
+        match &loaded.globals[0] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), "咲良・栞〜♥\0".as_bytes()),
+            _ => panic!("expected global string"),
+        }
+        match &loaded.globals[1] {
+            SerValue::Complex(c) => {
+                assert_eq!(c.entries[0].as_deref(), Some("澪♪\0".as_bytes()));
+                assert_eq!(nul_trim(c.entries[1].as_deref().unwrap()), papa_sjis.as_ref());
             }
-            _ => panic!("expected string"),
+            _ => panic!("expected complex"),
         }
-        match &vals[1] {
-            SerValue::String(b) => assert_eq!(b.as_ref(), sjis_script.as_ref()),
-            _ => panic!("expected string"),
+        match &loaded.thread_globals[0] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), "冴\0".as_bytes()),
+            _ => panic!("expected thread string"),
         }
-        transcode_ser_values_for_read(&mut vals, true);
-        match &vals[0] {
-            SerValue::String(b) => assert_eq!(b.as_ref(), "主角名称\0".as_bytes()),
-            _ => panic!("expected string"),
+        match &loaded.locals[0] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), "優花\0".as_bytes()),
+            _ => panic!("expected local string"),
         }
-        match &vals[1] {
-            SerValue::String(b) => assert_eq!(b.as_ref(), sjis_script.as_ref()),
-            _ => panic!("expected string"),
+        let loaded_sys = host.save_read_system_impl().expect("read system");
+        match &loaded_sys.values[0] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), "囧・我买了個包♪\0".as_bytes()),
+            _ => panic!("expected system string"),
+        }
+
+        // 3. 复制存档自动共享同哈希侧车；改标题后新哈希侧车同步更新
+        host.save_copy_slot_impl(1, 2);
+        assert_eq!(host.save_read_meta_impl(2), desc_orig);
+        host.save_write_title_impl(2, "新标题・♪♥".as_bytes());
+        assert_eq!(host.save_read_meta_impl(2), "新标题・♪♥");
+        let loaded2 = host.save_read_slot_impl(2).expect("read slot 2");
+        assert_eq!(
+            read_history_recs_from_end(&loaded2.header.text_state_blob)[1],
+            "冴・優花・囧〜♪♥".as_bytes()
+        );
+
+        // 4. 侧车损坏或哈希不符时静默回退启发式，不崩溃
+        let hash1 = save_encoding::sha256_hex(&disk_bytes);
+        let sc_path = sidecar_root.join(format!("{hash1}.json"));
+        std::fs::write(&sc_path, b"{corrupt json").unwrap();
+        assert_eq!(host.save_read_meta_impl(1), "澪·栞～咲良??");
+        std::fs::write(
+            &sc_path,
+            br#"{"version":1,"sav_hash":"0000","description":[65]}"#,
+        )
+        .unwrap();
+        assert_eq!(host.save_read_meta_impl(1), "澪·栞～咲良??");
+
+        // 5. 侧车数量清理
+        for i in 0..5 {
+            std::fs::write(sidecar_root.join(format!("dummy_{i}.json")), b"{}").unwrap();
+        }
+        save_encoding::prune_sidecar_dir(&sidecar_root, 2);
+        let remaining = std::fs::read_dir(&sidecar_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .count();
+        assert!(remaining <= 2);
+
+        let _ = std::fs::remove_dir_all(&sidecar_root);
+    }
+
+    #[test]
+    fn fallback_heuristic_handles_gbk_ext_halfwidth_kana_and_ja_mode() {
+        // 1. 纯半角片假名 "ﾊﾟﾊﾟ" (CP932 CA DF CA DF) 判为日文，绝不误判成中文
+        let (papa_sjis, _, _) = SHIFT_JIS.encode("ﾊﾟﾊﾟ");
+        assert_eq!(
+            save_encoding::classify_non_utf8(&papa_sjis),
+            save_encoding::TextEncodingGuess::SjisStrong
+        );
+        assert_eq!(save_encoding::decode_save_text(&papa_sjis, true, Some(true)), "ﾊﾟﾊﾟ");
+        assert_eq!(save_encoding::decode_save_text(&papa_sjis, false, None), "ﾊﾟﾊﾟ");
+
+        // 2. 含 GBK 扩展区汉字的中文词/句无侧车时仍正确判为中文（含 ja 模式）
+        for sample in ["我买了個包", "“喆”先生", "咲良", "優花"] {
+            let (gbk, _, unmappable) = encoding_rs::GBK.encode(sample);
+            assert!(!unmappable, "{sample}");
+            assert_eq!(
+                save_encoding::classify_non_utf8(&gbk),
+                save_encoding::TextEncodingGuess::GbkStrong,
+                "expected GbkStrong for {sample}"
+            );
+            assert_eq!(save_encoding::decode_save_text(&gbk, false, None), sample);
+            assert_eq!(save_encoding::decode_save_text(&gbk, true, None), sample);
+        }
+
+        // 3. 单字 GBK 扩展区（澪/栞/冴/囧）在同存档中文上下文倾向辅助下正确解为中文
+        for ch in ["澪", "栞", "冴", "囧"] {
+            let (gbk, _, _) = encoding_rs::GBK.encode(ch);
+            assert_eq!(save_encoding::decode_save_text(&gbk, false, Some(true)), ch);
+            assert_eq!(save_encoding::decode_save_text(&gbk, true, Some(true)), ch);
+        }
+
+        // 4. ja 模式读取无侧车中文档（标题 + 历史），再存盘不把中文写坏为 ???
+        let store = Arc::new(MemoryStore::new());
+        let mut ja_host = test_host(); // patch=None, overlay=None -> ja 模式
+        assert!(!ja_host.is_localized_zh());
+        ja_host.set_save_store(store.clone());
+
+        let mut header = SavHeader::new(&SavLayout::OWARUSEKAI);
+        let (gbk_title, _, _) = encoding_rs::GBK.encode("我买了個包");
+        header.description[..gbk_title.len()].copy_from_slice(&gbk_title);
+        let (gbk_mio, _, _) = encoding_rs::GBK.encode("澪");
+        let (gbk_line, _, _) = encoding_rs::GBK.encode("“喆”先生与咲良");
+        push_history_rec(&mut header.text_state_blob, &gbk_line);
+        push_history_rec(&mut header.text_state_blob, &gbk_mio);
+        let (sjis_script, _, _) = SHIFT_JIS.encode("●vsバトル戦.mjo");
+        let mut pc_cn_sav = SavFile {
+            header,
+            thumbnail: None,
+            script_state: vec![Default::default()],
+            global_slot_heads: Vec::new(),
+            thread_slot_heads: Vec::new(),
+            local_slot_heads: Vec::new(),
+            globals: vec![SerValue::String(Arc::from(sjis_script.as_ref()))],
+            thread_globals: Vec::new(),
+            locals: Vec::new(),
+        };
+        let raw_pc = write_sav_with_layout(&mut pc_cn_sav, &SavLayout::OWARUSEKAI).unwrap();
+        store.write("majiro_0001.sav", &raw_pc).unwrap();
+
+        // ja 模式读列表标题、历史均显示中文，Shift-JIS 脚本名变量保持原字节
+        assert_eq!(ja_host.save_read_meta_impl(1), "我买了個包");
+        let loaded = ja_host.save_read_slot_impl(1).expect("ja reads cn save");
+        let recs = read_history_recs_from_end(&loaded.header.text_state_blob);
+        assert_eq!(recs[0], "澪".as_bytes());
+        assert_eq!(recs[1], "“喆”先生与咲良".as_bytes());
+        match &loaded.globals[0] {
+            SerValue::String(b) => assert_eq!(nul_trim(b), sjis_script.as_ref()),
+            _ => panic!("expected sjis script name untouched"),
+        }
+
+        // ja 模式再存盘：中文历史不会变成 ???
+        assert!(ja_host.save_write_slot_impl(2, &loaded, &MssFile::default()));
+        let loaded2 = ja_host.save_read_slot_impl(2).expect("read re-saved slot");
+        let recs2 = read_history_recs_from_end(&loaded2.header.text_state_blob);
+        assert_eq!(recs2[0], "澪".as_bytes());
+        assert_eq!(recs2[1], "“喆”先生与咲良".as_bytes());
+    }
+
+    #[test]
+    fn patch_locale_controls_zh_detection() {
+        assert!(save_encoding::is_zh_gbk_locale("zh"));
+        assert!(save_encoding::is_zh_gbk_locale("zh-CN"));
+        assert!(save_encoding::is_zh_gbk_locale("zh_Hans"));
+        assert!(!save_encoding::is_zh_gbk_locale("en"));
+        assert!(!save_encoding::is_zh_gbk_locale("ja"));
+        assert!(!save_encoding::is_zh_gbk_locale("zh-TW"));
+        assert!(!save_encoding::is_zh_gbk_locale(""));
+
+        // 仅换图/英文/无 locale 的 patch.toml 不被误判为中文
+        for (tag, toml_content, expected_zh) in [
+            ("img-only", "format = 1\nid = \"hd\"\n[presentation]\nscale = 2\n", false),
+            ("en-patch", "format = 1\nid = \"en\"\n[localization]\nlocale = \"en\"\n", false),
+            ("zh-patch", "format = 1\nid = \"cn\"\n[localization]\nlocale = \"zh-CN\"\n", true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "remajiro-patch-loc-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("patch.toml"), toml_content).unwrap();
+            let bundle = crate::patch::PatchBundle::load(&dir).expect("load synthetic patch");
+            let vfs = Vfs::from_memory(Vec::new()).expect("vfs");
+            let host = EngineHost::with_profile(vfs, None, Some(bundle), &crate::profile::GameProfile::OWARUSEKAI)
+                .expect("host");
+            assert_eq!(host.is_localized_zh(), expected_zh, "case {tag}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

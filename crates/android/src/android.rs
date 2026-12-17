@@ -558,6 +558,9 @@ pub fn android_main(android: AndroidApp) {
     let result = (|| -> Result<(), String> {
         let root = PathBuf::from(java.field("gameDir")?);
         let save_dir = PathBuf::from(java.field("saveDir")?);
+        let sidecar_dir_raw = java.field("sidecarDir").unwrap_or_default();
+        let sidecar_dir = (!sidecar_dir_raw.trim().is_empty())
+            .then(|| PathBuf::from(sidecar_dir_raw.trim()));
         let settings = launch_settings::parse(
             &java.field("settingsJson")?,
             &java.field("language")?,
@@ -620,6 +623,9 @@ pub fn android_main(android: AndroidApp) {
             EngineHost::with_profile(vfs, font.as_deref(), patch, &game_profile)?;
         log::info!("[PATCH] host_ready_ms={}", started.elapsed().as_millis());
         host.set_save_dir(save_dir.clone());
+        if let Some(dir) = sidecar_dir {
+            host.set_sidecar_dir(dir);
+        }
         let (bgm, voice, se) = settings.master_volumes();
         if let Some(value) = bgm {
             host.set_music_master_volume(value);

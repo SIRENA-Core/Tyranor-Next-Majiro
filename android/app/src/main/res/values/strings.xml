@@ -12,6 +12,7 @@
     <string name="save_dir_failed">Cannot create or open the savedata folder in the game directory.</string>
     <string name="save_dir_unwritable">The savedata folder in the game directory is not writable. Check storage permissions and free space.</string>
     <string name="save_dir_escape">The savedata path resolves outside the game directory and cannot be used.</string>
+    <string name="save_migration_failed">Some legacy saves could not be migrated into savedata. Launch was stopped to protect existing progress; free up space or check permissions and retry.</string>
     <string name="font_install_failed">Cannot install the bundled font.</string>
     <string name="launch_failed">Majiro launch failed</string>
     <string name="return_to_tyn">Return to TYN</string>

@@ -94,12 +94,18 @@ public final class MajiroLaunchActivity extends Activity {
             File markerFile = new File(getFilesDir(), "games/" + key + "/" + MajiroSaveDir.MIGRATION_MARKER);
             MajiroSaveDir.MigrationResult migration =
                     MajiroSaveDir.migrateLegacyIfNeeded(legacyDir, markerFile, save);
-            if (migration.copied > 0 || migration.failed > 0) {
+            if (migration.failed > 0) {
+                android.util.Log.e(TAG, "legacy save migration partially failed: copied=" + migration.copied
+                        + " skipped=" + migration.skipped
+                        + " failed=" + migration.failed);
+                throw new IllegalStateException(ui.getString(R.string.save_migration_failed));
+            }
+            if (migration.copied > 0) {
                 android.util.Log.i(TAG, "legacy save migration: copied=" + migration.copied
                         + " skipped=" + migration.skipped
-                        + " failed=" + migration.failed
                         + " marker=" + migration.markerWritten);
             }
+            File sidecarDir = new File(getFilesDir(), "save-text-sidecars");
             File font=new File(getFilesDir(),"NotoSansSC-Regular-v1.ttf");
             if(!font.isFile()) {
                 File temporary=new File(getFilesDir(),"NotoSansSC-Regular.tmp");
@@ -110,6 +116,7 @@ public final class MajiroLaunchActivity extends Activity {
             }
             Intent game=new Intent(this,MajiroActivity.class);
             game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
+            game.putExtra("sidecarDir",sidecarDir.getPath());
             game.putExtra("gameProfile",profile);
             game.putExtra("language",request.legacyLanguage);
             game.putExtra("settingsJson",request.settingsJson);

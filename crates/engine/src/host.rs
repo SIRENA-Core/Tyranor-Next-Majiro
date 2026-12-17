@@ -421,6 +421,7 @@ pub struct EngineHost {
     save_dialog_avail_flag: bool,
     save_last_command_active: bool,
     storage: Arc<dyn SaveStore>,
+    sidecar_dir: Option<PathBuf>,
     save_description: Vec<u8>,
     last_save_meta_bytes: Vec<u8>,
     last_localized_parts: Vec<vm::host::LocalizedLinePart>,
@@ -625,6 +626,7 @@ impl EngineHost {
             save_dialog_avail_flag: false,
             save_last_command_active: false,
             storage: Arc::new(FsStore::new("savedata")),
+            sidecar_dir: None,
             save_description: Vec::new(),
             last_save_meta_bytes: Vec::new(),
             last_localized_parts: Vec::new(),
@@ -646,6 +648,9 @@ impl EngineHost {
     }
     pub fn set_save_dir(&mut self, path: impl Into<PathBuf>) {
         self.set_save_store(Arc::new(FsStore::new(path.into())));
+    }
+    pub fn set_sidecar_dir(&mut self, path: impl Into<PathBuf>) {
+        self.sidecar_dir = Some(path.into());
     }
     pub fn controls(&self) -> &EngineControls {
         &self.controls
@@ -2423,6 +2428,7 @@ mod image_files;
 mod input;
 mod pages;
 mod runtime;
+mod save_encoding;
 mod save_host;
 mod sprites;
 use sprites::compose_presented_scene_snapshot;

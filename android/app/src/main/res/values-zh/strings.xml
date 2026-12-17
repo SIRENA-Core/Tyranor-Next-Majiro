@@ -12,6 +12,7 @@
     <string name="save_dir_failed">无法在游戏目录中创建或打开 savedata 存档目录。</string>
     <string name="save_dir_unwritable">游戏目录中的 savedata 存档目录不可写，请检查存储权限或剩余空间。</string>
     <string name="save_dir_escape">savedata 路径指向游戏目录之外，已拒绝使用。</string>
+    <string name="save_migration_failed">部分旧存档迁移到 savedata 失败，已停止启动以防覆盖原有进度。旧档原件已保留，请检查存储空间或权限后重试。</string>
     <string name="font_install_failed">无法安装内置字体。</string>
     <string name="launch_failed">Majiro 启动失败</string>
     <string name="return_to_tyn">返回 TYN</string>

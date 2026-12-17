@@ -12,6 +12,7 @@
     <string name="save_dir_failed">ゲームフォルダー内に savedata フォルダーを作成または開けません。</string>
     <string name="save_dir_unwritable">ゲームフォルダー内の savedata フォルダーに書き込めません。権限と空き容量を確認してください。</string>
     <string name="save_dir_escape">savedata のパスがゲームフォルダー外を指しているため使用できません。</string>
+    <string name="save_migration_failed">旧セーブデータの一部を savedata へ移行できなかったため起動を中止しました。元のデータは保持されています。空き容量と権限を確認して再試行してください。</string>
     <string name="font_install_failed">内蔵フォントをインストールできません。</string>
     <string name="launch_failed">Majiro の起動に失敗しました</string>
     <string name="return_to_tyn">TYN に戻る</string>
