@@ -628,9 +628,7 @@ pub fn android_main(android: AndroidApp) {
         let initial_script = if source == "installed"
             || patch.as_ref().is_some_and(|p| {
                 p.locale()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("zh")
+                    .is_some_and(|loc| loc.trim().to_ascii_lowercase().starts_with("zh"))
             })
         {
             engine::text::FontScript::SimplifiedChinese
