@@ -138,6 +138,7 @@ impl EngineHost {
         save: &formats::save::SavFile,
     ) -> bool {
         let mut save = save.clone();
+        self.prepare_sav_for_disk(&mut save);
         save.thumbnail = self.save_thumbnail.clone();
         if let Some(thumbnail) = &save.thumbnail {
             save.header.thumb_w = thumbnail.width;
@@ -180,7 +181,8 @@ impl EngineHost {
             }
         };
         match formats::save::read_sav_with_layout(&bytes, &self.sav_layout) {
-            Ok(save) => {
+            Ok(mut save) => {
+                self.normalize_sav_from_disk(&mut save);
                 self.save_description = save
                     .header
                     .description

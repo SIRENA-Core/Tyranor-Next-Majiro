@@ -65,6 +65,29 @@ impl FsStore {
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
+    /// 查找已存在文件：先精确匹配，再在目录顶层做 ASCII 大小写不敏感匹配（兼容 PC 大写文件名）。
+    fn resolve_existing(&self, name: &str) -> Option<PathBuf> {
+        let exact = self.path(name);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        let entries = std::fs::read_dir(&self.root).ok()?;
+        let mut matched: Option<(String, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let lossy = file_name.to_string_lossy();
+            if lossy.eq_ignore_ascii_case(name) {
+                let path = entry.path();
+                if path.is_file() {
+                    let key = lossy.into_owned();
+                    if matched.as_ref().is_none_or(|(prev, _)| key < *prev) {
+                        matched = Some((key, path));
+                    }
+                }
+            }
+        }
+        matched.map(|(_, path)| path)
+    }
     fn ensure_root(&self) -> Result<(), String> {
         if let Err(error) = std::fs::create_dir_all(&self.root) {
             return Err(format!("create {}: {}", self.root.display(), error));
@@ -74,7 +97,8 @@ impl FsStore {
 }
 impl SaveStore for FsStore {
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        match std::fs::read(self.path(name)) {
+        let target = self.resolve_existing(name).unwrap_or_else(|| self.path(name));
+        match std::fs::read(&target) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),
@@ -82,10 +106,12 @@ impl SaveStore for FsStore {
     }
     fn write(&self, name: &str, data: &[u8]) -> Result<(), String> {
         self.ensure_root()?;
-        atomic_write_file(&self.path(name), data)
+        let target = self.resolve_existing(name).unwrap_or_else(|| self.path(name));
+        atomic_write_file(&target, data)
     }
     fn delete(&self, name: &str) {
-        if let Err(error) = std::fs::remove_file(self.path(name)) {
+        let target = self.resolve_existing(name).unwrap_or_else(|| self.path(name));
+        if let Err(error) = std::fs::remove_file(&target) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("[STORAGE] failed to delete {}: {}", name, error);
             }
@@ -96,10 +122,12 @@ impl SaveStore for FsStore {
             return Err(format!("{src} does not exist"));
         };
         self.ensure_root()?;
-        atomic_write_file(&self.path(dst), &data)
+        let target = self.resolve_existing(dst).unwrap_or_else(|| self.path(dst));
+        atomic_write_file(&target, &data)
     }
     fn last_modified(&self, name: &str) -> Option<SystemTime> {
-        let modified = std::fs::metadata(self.path(name))
+        let target = self.resolve_existing(name).unwrap_or_else(|| self.path(name));
+        let modified = std::fs::metadata(&target)
             .and_then(|metadata| metadata.modified())
             .ok()?;
         Some(native_system_time(modified))
@@ -282,6 +310,28 @@ mod tests {
             assert_eq!(preserved.as_deref(), Some(&b"old-content"[..]));
             assert_eq!(entries, vec!["slot.sav".to_string()]);
         }
+    }
+    #[test]
+    fn fs_store_case_insensitive_read_write_and_delete() {
+        let temp = TempDir::new("case-insensitive");
+        let root = temp.path.join("savedata");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("MAJIRO_0001.SAV"), b"pc-upper").unwrap();
+        let store = FsStore::new(&root);
+        assert_eq!(
+            store.read("majiro_0001.sav").unwrap().as_deref(),
+            Some(&b"pc-upper"[..])
+        );
+        assert!(store.last_modified("majiro_0001.sav").is_some());
+        store.write("majiro_0001.sav", b"updated-pc").unwrap();
+        assert_eq!(dir_entries(&root).len(), 1);
+        assert_eq!(
+            store.read("majiro_0001.sav").unwrap().as_deref(),
+            Some(&b"updated-pc"[..])
+        );
+        store.delete("majiro_0001.sav");
+        assert!(store.read("majiro_0001.sav").unwrap().is_none());
+        assert!(dir_entries(&root).is_empty());
     }
 }
 

@@ -41,6 +41,7 @@ impl EngineHost {
         self.save_last_command_active = true;
         let name = self.save_slot_name(slot);
         let mut save = save.clone();
+        self.prepare_sav_for_disk(&mut save);
         save.thumbnail = self.save_thumbnail.clone();
         if let Some(thumbnail) = &save.thumbnail {
             save.header.thumb_w = thumbnail.width;
@@ -68,6 +69,7 @@ impl EngineHost {
     }
     pub(super) fn save_write_system_impl(&mut self, system: &MssFile) -> bool {
         let mut system = system.clone();
+        transcode_ser_values_for_write(&mut system.values, self.is_localized_zh());
         if let Ok(Some(bytes)) = self.storage.read(SYSTEM_MSS) {
             if let Ok(existing) = read_mss(&bytes) {
                 system.header_tail = existing.header_tail;
@@ -241,7 +243,8 @@ impl EngineHost {
         };
         let layout = self.sav_layout_for_bytes(&bytes);
         match read_sav_with_layout(&bytes, &layout) {
-            Ok(save) => {
+            Ok(mut save) => {
+                self.normalize_sav_from_disk(&mut save);
                 self.save_description = nul_trim(&save.header.description).to_vec();
                 self.save_thumbnail = save.thumbnail.clone();
                 Some(save)
@@ -262,7 +265,10 @@ impl EngineHost {
             }
         };
         match read_mss(&bytes) {
-            Ok(system) => {
+            Ok(mut system) => {
+                if self.is_localized_zh() {
+                    transcode_ser_values_for_read(&mut system.values, true);
+                }
                 self.merge_picture_hashes(&system);
                 Some(system)
             }
@@ -293,8 +299,9 @@ impl EngineHost {
             }
         };
         let localized = self.localize_save_description_impl(title);
+        let disk_desc = encode_pc_description_slice(&localized, self.is_localized_zh());
         let layout = self.sav_layout_for_bytes(&bytes);
-        if let Err(error) = patch_sav_description_with_layout(&mut bytes, &localized, &layout)
+        if let Err(error) = patch_sav_description_with_layout(&mut bytes, &disk_desc, &layout)
         {
             eprintln!("[SAVE] rejected title patch {}: {}", name, error);
             return;
@@ -366,11 +373,30 @@ impl EngineHost {
         self.remember_save_description_bytes(&text);
         text
     }
+    pub(super) fn is_localized_zh(&self) -> bool {
+        self.patch.is_some() || self.vfs.overlay.is_some()
+    }
+    pub(super) fn prepare_sav_for_disk(&self, save: &mut SavFile) {
+        let use_gbk = self.is_localized_zh();
+        save.header.description = encode_pc_description(&save.header.description, use_gbk);
+        save.header.text_state_blob =
+            transcode_history_buf_for_write(&save.header.text_state_blob, use_gbk);
+        transcode_ser_values_for_write(&mut save.globals, use_gbk);
+        transcode_ser_values_for_write(&mut save.thread_globals, use_gbk);
+        transcode_ser_values_for_write(&mut save.locals, use_gbk);
+    }
+    pub(super) fn normalize_sav_from_disk(&self, save: &mut SavFile) {
+        if !self.is_localized_zh() {
+            return;
+        }
+        save.header.text_state_blob =
+            transcode_history_buf_for_read(&save.header.text_state_blob, true);
+        transcode_ser_values_for_read(&mut save.globals, true);
+        transcode_ser_values_for_read(&mut save.thread_globals, true);
+        transcode_ser_values_for_read(&mut save.locals, true);
+    }
     pub(super) fn description_text(&self, raw: &[u8]) -> String {
-        let raw = nul_trim(raw);
-        crate::text::unicode_override_text(raw)
-            .map(str::to_owned)
-            .unwrap_or_else(|| decode_sjis(raw))
+        decode_save_text(raw, self.is_localized_zh())
     }
     pub(super) fn remember_save_description_bytes(&mut self, text: &str) {
         self.last_save_meta_bytes = vm::Value::string_text(text)
@@ -694,6 +720,284 @@ fn nul_trim(bytes: &[u8]) -> &[u8] {
 fn decode_sjis(bytes: &[u8]) -> String {
     SHIFT_JIS.decode(bytes).0.into_owned()
 }
+/// 将 UTF-8 文本编码为 PC 兼容单/双字节编码（中文汉化用 GBK，原版/日文用 CP932）。
+/// 不可编码字符以 ASCII `?` 替换，不产生 `&#...;` HTML 实体，也不包含嵌入 NUL。
+fn encode_pc_text(text: &str, use_gbk: bool) -> Vec<u8> {
+    let encoding = if use_gbk { encoding_rs::GBK } else { SHIFT_JIS };
+    let mut out = Vec::with_capacity(text.len());
+    let mut ch_buf = [0u8; 4];
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch.is_ascii() {
+            out.push(ch as u8);
+            continue;
+        }
+        let s = ch.encode_utf8(&mut ch_buf);
+        let (encoded, _, had_unmappable) = encoding.encode(s);
+        if had_unmappable {
+            out.push(b'?');
+        } else {
+            out.extend_from_slice(&encoded);
+        }
+    }
+    out
+}
+fn encode_pc_description_slice(raw: &[u8], use_gbk: bool) -> Vec<u8> {
+    let trimmed = nul_trim(raw);
+    if let Some(text) = crate::text::unicode_override_text(trimmed) {
+        let encoding = if use_gbk { encoding_rs::GBK } else { SHIFT_JIS };
+        let mut out = Vec::with_capacity(127);
+        let mut ch_buf = [0u8; 4];
+        for ch in text.chars() {
+            if ch == '\0' {
+                continue;
+            }
+            if ch.is_ascii() {
+                if out.len() + 1 > 127 {
+                    break;
+                }
+                out.push(ch as u8);
+                continue;
+            }
+            let s = ch.encode_utf8(&mut ch_buf);
+            let (encoded, _, had_unmappable) = encoding.encode(s);
+            let piece: &[u8] = if had_unmappable { b"?" } else { &encoded };
+            if out.len() + piece.len() > 127 {
+                break;
+            }
+            out.extend_from_slice(piece);
+        }
+        return out;
+    }
+    trimmed[..trimmed.len().min(127)].to_vec()
+}
+fn encode_pc_description(raw: &[u8; 128], use_gbk: bool) -> [u8; 128] {
+    let encoded = encode_pc_description_slice(raw, use_gbk);
+    let mut out = [0u8; 128];
+    let len = encoded.len().min(127);
+    out[..len].copy_from_slice(&encoded[..len]);
+    out
+}
+/// 区分 GBK 简体中文与 CP932 日文：仅当字节流能严格按 GBK 解码、包含 GB2312 双字节区
+/// （`0xA1..=0xF7` + `0xA1..=0xFE`）且不含 Shift-JIS 假名/标点前导字节（`0x81..=0x9F`）时
+/// 判定为 GBK，避免误把含假名或 Shift-JIS 脚本名的变量转码。
+fn looks_like_gbk_over_sjis(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.is_ascii() {
+        return false;
+    }
+    if encoding_rs::GBK
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .is_none()
+    {
+        return false;
+    }
+    let mut gb2312_pairs = 0usize;
+    let mut sjis_low_lead_pairs = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        let Some(&next) = bytes.get(i + 1) else {
+            return false;
+        };
+        if (0x81..=0x9F).contains(&b) {
+            sjis_low_lead_pairs += 1;
+        } else if (0xA1..=0xF7).contains(&b) && (0xA1..=0xFE).contains(&next) {
+            gb2312_pairs += 1;
+        }
+        i += 2;
+    }
+    gb2312_pairs > 0 && sjis_low_lead_pairs == 0
+}
+fn decode_save_text(raw: &[u8], prefer_gbk: bool) -> String {
+    let raw = nul_trim(raw);
+    if let Some(text) = crate::text::unicode_override_text(raw) {
+        return text.to_owned();
+    }
+    if prefer_gbk && looks_like_gbk_over_sjis(raw) {
+        if let Some(decoded) =
+            encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(raw)
+        {
+            return decoded.into_owned();
+        }
+    }
+    decode_sjis(raw)
+}
+/// 解析 40,000 字节右对齐反向链表 `history_buf`（`[payload][0x00][u16_le(total)]`），
+/// 转换每条记录后以完全相同的定长结构重建。若不含需转码记录或格式不符则原样返回。
+fn map_history_buf<F>(blob: &[u8], mut transform: F) -> Vec<u8>
+where
+    F: FnMut(&[u8]) -> Option<Vec<u8>>,
+{
+    if blob.len() < 3 {
+        return blob.to_vec();
+    }
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut any_changed = false;
+    let mut cursor = blob.len();
+    while cursor >= 3 {
+        let total = u16::from_le_bytes([blob[cursor - 2], blob[cursor - 1]]) as usize;
+        if total == 0 {
+            break;
+        }
+        if total < 3 || total > cursor || blob[cursor - 3] != 0 {
+            return blob.to_vec();
+        }
+        let payload = &blob[cursor - total..cursor - 3];
+        if let Some(mapped) = transform(payload) {
+            any_changed = true;
+            records.push(mapped);
+        } else {
+            records.push(payload.to_vec());
+        }
+        cursor -= total;
+    }
+    if !any_changed {
+        return blob.to_vec();
+    }
+    records.reverse();
+    let mut rebuilt = vec![0u8; blob.len()];
+    for payload in records {
+        let trimmed = nul_trim(&payload);
+        let total = trimmed.len().saturating_add(3);
+        if total > rebuilt.len() || total > usize::from(u16::MAX) {
+            continue;
+        }
+        let keep = rebuilt.len() - total;
+        rebuilt.copy_within(total.., 0);
+        rebuilt[keep..keep + trimmed.len()].copy_from_slice(trimmed);
+        rebuilt[keep + trimmed.len()] = 0;
+        let end = rebuilt.len();
+        rebuilt[end - 2..].copy_from_slice(&(total as u16).to_le_bytes());
+    }
+    rebuilt
+}
+fn transcode_history_buf_for_write(blob: &[u8], use_gbk: bool) -> Vec<u8> {
+    map_history_buf(blob, |payload| {
+        crate::text::unicode_override_text(payload).map(|text| encode_pc_text(text, use_gbk))
+    })
+}
+fn transcode_history_buf_for_read(blob: &[u8], prefer_gbk: bool) -> Vec<u8> {
+    if !prefer_gbk {
+        return blob.to_vec();
+    }
+    map_history_buf(blob, |payload| {
+        if crate::text::unicode_override_text(payload).is_some()
+            || !looks_like_gbk_over_sjis(payload)
+        {
+            return None;
+        }
+        encoding_rs::GBK
+            .decode_without_bom_handling_and_without_replacement(payload)
+            .map(|decoded| decoded.into_owned().into_bytes())
+    })
+}
+fn transcode_ser_values_for_write(values: &mut [formats::save::SerValue], use_gbk: bool) {
+    use formats::save::{ComplexPayload, SerValue};
+    for value in values.iter_mut() {
+        match value {
+            SerValue::String(bytes) => {
+                if let Some(text) = crate::text::unicode_override_text(bytes) {
+                    let mut encoded = encode_pc_text(text, use_gbk);
+                    if bytes.ends_with(&[0]) {
+                        encoded.push(0);
+                    }
+                    *bytes = Arc::from(encoded);
+                }
+            }
+            SerValue::Complex(complex) => {
+                let any_utf8 = complex
+                    .entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| crate::text::unicode_override_text(entry).is_some());
+                if any_utf8 {
+                    let entries = complex
+                        .entries
+                        .iter()
+                        .map(|opt| {
+                            opt.as_ref().map(|entry| {
+                                if let Some(text) = crate::text::unicode_override_text(entry) {
+                                    let mut encoded = encode_pc_text(text, use_gbk);
+                                    if entry.ends_with(&[0]) {
+                                        encoded.push(0);
+                                    }
+                                    Arc::from(encoded)
+                                } else {
+                                    Arc::clone(entry)
+                                }
+                            })
+                        })
+                        .collect();
+                    *complex = Arc::new(ComplexPayload {
+                        dims: complex.dims,
+                        entries,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn transcode_ser_values_for_read(values: &mut [formats::save::SerValue], prefer_gbk: bool) {
+    use formats::save::{ComplexPayload, SerValue};
+    if !prefer_gbk {
+        return;
+    }
+    let decode_entry = |bytes: &[u8]| -> Option<Arc<[u8]>> {
+        let trimmed = nul_trim(bytes);
+        if crate::text::unicode_override_text(trimmed).is_some()
+            || !looks_like_gbk_over_sjis(trimmed)
+        {
+            return None;
+        }
+        let decoded = encoding_rs::GBK
+            .decode_without_bom_handling_and_without_replacement(trimmed)?;
+        let mut out = decoded.into_owned().into_bytes();
+        if bytes.ends_with(&[0]) {
+            out.push(0);
+        }
+        Some(Arc::from(out))
+    };
+    for value in values.iter_mut() {
+        match value {
+            SerValue::String(bytes) => {
+                if let Some(decoded) = decode_entry(bytes) {
+                    *bytes = decoded;
+                }
+            }
+            SerValue::Complex(complex) => {
+                let mut changed = false;
+                let entries: Vec<Option<Arc<[u8]>>> = complex
+                    .entries
+                    .iter()
+                    .map(|opt| {
+                        opt.as_ref().map(|entry| {
+                            if let Some(decoded) = decode_entry(entry) {
+                                changed = true;
+                                decoded
+                            } else {
+                                Arc::clone(entry)
+                            }
+                        })
+                    })
+                    .collect();
+                if changed {
+                    *complex = Arc::new(ComplexPayload {
+                        dims: complex.dims,
+                        entries,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
 fn format_last_write_time(modified: SystemTime) -> Option<String> {
     crate::platform_services::format_save_last_write_time(modified)
 }
@@ -991,6 +1295,90 @@ mod tests {
         assert_eq!(get_pixel(&host, page, 0, 0), [11, 1, 1, 255]);
         assert_eq!(get_pixel(&host, page, 1, 0), [11, 1, 1, 255]);
         assert_eq!(get_pixel(&host, page, 2, 0), [22, 2, 2, 255]);
+    }
+
+    #[test]
+    fn pc_encoding_roundtrip_description_history_and_vars() {
+        // 1. 中文 UTF-8 说明写入 GBK（非 UTF-8、无 HTML 实体），读回一致
+        let mut raw_desc = [0u8; 128];
+        let zh_src = "序章：合成样例甲😀测试";
+        raw_desc[..zh_src.len()].copy_from_slice(zh_src.as_bytes());
+        let gbk_desc = encode_pc_description(&raw_desc, true);
+        let gbk_trimmed = nul_trim(&gbk_desc);
+        assert!(crate::text::unicode_override_text(gbk_trimmed).is_none());
+        assert!(!gbk_trimmed.windows(2).any(|w| w == b"&#"));
+        assert_eq!(decode_save_text(&gbk_desc, true), "序章：合成样例甲?测试");
+
+        // 2. 兼容此前写出的 UTF-8 旧档说明
+        assert_eq!(decode_save_text(&raw_desc, true), zh_src);
+        assert_eq!(decode_save_text(&raw_desc, false), zh_src);
+
+        // 3. CP932 日文说明在日文与中文模式下均不误判为 GBK
+        let (sjis_jp, _, _) = SHIFT_JIS.encode("「あっ…朝？」");
+        assert!(!looks_like_gbk_over_sjis(&sjis_jp));
+        assert_eq!(decode_save_text(&sjis_jp, true), "「あっ…朝？」");
+        assert_eq!(decode_save_text(&sjis_jp, false), "「あっ…朝？」");
+
+        // 4. 40,000 字节 history_buf 写入转 GBK、读回转 UTF-8，且保持定长结构
+        let mut hist = vec![0u8; 40_000];
+        let push_rec = |buf: &mut [u8], payload: &[u8]| {
+            let total = payload.len() + 3;
+            let keep = buf.len() - total;
+            buf.copy_within(total.., 0);
+            buf[keep..keep + payload.len()].copy_from_slice(payload);
+            buf[keep + payload.len()] = 0;
+            let end = buf.len();
+            buf[end - 2..].copy_from_slice(&(total as u16).to_le_bytes());
+        };
+        push_rec(&mut hist, "第一句中文对白".as_bytes());
+        push_rec(&mut hist, &sjis_jp);
+        let disk_hist = transcode_history_buf_for_write(&hist, true);
+        assert_eq!(disk_hist.len(), 40_000);
+        // 末尾记录仍是日文 CP932，前一条已转为 GBK
+        let last_total = u16::from_le_bytes([disk_hist[39_998], disk_hist[39_999]]) as usize;
+        assert_eq!(&disk_hist[40_000 - last_total..40_000 - 3], &sjis_jp[..]);
+        let prev_end = 40_000 - last_total;
+        let prev_total = u16::from_le_bytes([disk_hist[prev_end - 2], disk_hist[prev_end - 1]]) as usize;
+        let prev_payload = &disk_hist[prev_end - prev_total..prev_end - 3];
+        assert!(crate::text::unicode_override_text(prev_payload).is_none());
+        assert!(looks_like_gbk_over_sjis(prev_payload));
+        let restored_hist = transcode_history_buf_for_read(&disk_hist, true);
+        assert_eq!(restored_hist.len(), 40_000);
+        let r_last = u16::from_le_bytes([restored_hist[39_998], restored_hist[39_999]]) as usize;
+        let r_prev_end = 40_000 - r_last;
+        let r_prev_total = u16::from_le_bytes([restored_hist[r_prev_end - 2], restored_hist[r_prev_end - 1]]) as usize;
+        assert_eq!(
+            &restored_hist[r_prev_end - r_prev_total..r_prev_end - 3],
+            "第一句中文对白".as_bytes()
+        );
+
+        // 5. SerValue::String：中文变量往返 GBK，Shift-JIS 脚本名不被误改
+        let (sjis_script, _, _) = SHIFT_JIS.encode("●vsバトル戦.mjo");
+        let mut vals = vec![
+            SerValue::String(Arc::from("主角名称\0".as_bytes())),
+            SerValue::String(Arc::from(sjis_script.as_ref())),
+        ];
+        transcode_ser_values_for_write(&mut vals, true);
+        match &vals[0] {
+            SerValue::String(b) => {
+                assert!(b.ends_with(&[0]));
+                assert!(looks_like_gbk_over_sjis(nul_trim(b)));
+            }
+            _ => panic!("expected string"),
+        }
+        match &vals[1] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), sjis_script.as_ref()),
+            _ => panic!("expected string"),
+        }
+        transcode_ser_values_for_read(&mut vals, true);
+        match &vals[0] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), "主角名称\0".as_bytes()),
+            _ => panic!("expected string"),
+        }
+        match &vals[1] {
+            SerValue::String(b) => assert_eq!(b.as_ref(), sjis_script.as_ref()),
+            _ => panic!("expected string"),
+        }
     }
 
 }
