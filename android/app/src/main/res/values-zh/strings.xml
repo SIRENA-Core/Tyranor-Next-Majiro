@@ -5,11 +5,14 @@
     <string name="wrong_engine">启动请求指定了其他引擎。</string>
     <string name="missing_directory">缺少有效的游戏目录 GAME_DIR。</string>
     <string name="shared_storage_required">游戏目录必须位于可共享存储中。</string>
-    <string name="storage_permission">Majiro 需要读取游戏目录。请允许“所有文件访问权限”，随后返回。</string>
+    <string name="storage_permission">Majiro 需要读取游戏目录并在其 savedata 子目录中写入存档。请允许“所有文件访问权限”，随后返回。</string>
     <string name="open_settings">去设置</string>
     <string name="unreadable_directory">无法读取游戏目录或缺少 Majiro 游戏数据（.arc / start.mjo）</string>
     <string name="key_mismatch">GAME_KEY 与游戏目录不匹配。</string>
-    <string name="save_dir_failed">无法创建存档目录。</string>
+    <string name="save_dir_failed">无法在游戏目录中创建或打开 savedata 存档目录。</string>
+    <string name="save_dir_unwritable">游戏目录中的 savedata 存档目录不可写，请检查存储权限或剩余空间。</string>
+    <string name="save_dir_escape">savedata 路径指向游戏目录之外，已拒绝使用。</string>
+    <string name="save_migration_failed">部分旧存档迁移到 savedata 失败，已停止启动以防覆盖原有进度。旧档原件已保留，请检查存储空间或权限后重试。</string>
     <string name="font_install_failed">无法安装内置字体。</string>
     <string name="launch_failed">Majiro 启动失败</string>
     <string name="return_to_tyn">返回 TYN</string>

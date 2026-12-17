@@ -375,6 +375,7 @@ pub struct EngineHost {
     peak_quads: usize,
     text_files: HashMap<u32, TextFile>,
     mouse_pos: (i32, i32),
+    pointer_poll_generation: u64,
     logical_pointer_override: Option<(i32, i32)>,
     viewport_offset: (i32, i32),
     cursor_inside: bool,
@@ -421,6 +422,7 @@ pub struct EngineHost {
     save_dialog_avail_flag: bool,
     save_last_command_active: bool,
     storage: Arc<dyn SaveStore>,
+    sidecar_dir: Option<PathBuf>,
     save_description: Vec<u8>,
     last_save_meta_bytes: Vec<u8>,
     last_localized_parts: Vec<vm::host::LocalizedLinePart>,
@@ -468,6 +470,36 @@ impl EngineHost {
         let requested = font_path.map(Path::to_path_buf).or(game_font);
         let text_renderer =
             TextRenderer::load_with_fallbacks(requested.as_deref(), patch_fonts)?;
+        if let Some(path) = text_renderer.font_source() {
+            eprintln!("[FONT] using {}", path.display());
+        }
+        Ok(Self::new_with_text(vfs, text_renderer, patch, profile))
+    }
+    pub fn with_profile_and_script_fonts(
+        vfs: Vfs,
+        sc_font_path: Option<&Path>,
+        jp_font_path: Option<&Path>,
+        initial_script: crate::text::FontScript,
+        patch: Option<PatchBundle>,
+        profile: &crate::profile::GameProfile,
+    ) -> Result<Self, String> {
+        let mut priority_fonts = patch
+            .as_ref()
+            .map(PatchBundle::font_paths)
+            .unwrap_or_default()
+            .to_vec();
+        if let Some(game_font) = vfs
+            .find_path("font.ttf")
+            .or_else(|| vfs.find_path("font.ttc"))
+        {
+            priority_fonts.push(game_font);
+        }
+        let text_renderer = TextRenderer::load_with_script_fonts(
+            sc_font_path,
+            jp_font_path,
+            initial_script,
+            &priority_fonts,
+        )?;
         if let Some(path) = text_renderer.font_source() {
             eprintln!("[FONT] using {}", path.display());
         }
@@ -579,6 +611,7 @@ impl EngineHost {
             peak_quads: 0,
             text_files: HashMap::new(),
             mouse_pos: (0, 0),
+            pointer_poll_generation: 0,
             logical_pointer_override: None,
             viewport_offset: (0, 0),
             cursor_inside: false,
@@ -625,6 +658,7 @@ impl EngineHost {
             save_dialog_avail_flag: false,
             save_last_command_active: false,
             storage: Arc::new(FsStore::new("savedata")),
+            sidecar_dir: None,
             save_description: Vec::new(),
             last_save_meta_bytes: Vec::new(),
             last_localized_parts: Vec::new(),
@@ -646,6 +680,9 @@ impl EngineHost {
     }
     pub fn set_save_dir(&mut self, path: impl Into<PathBuf>) {
         self.set_save_store(Arc::new(FsStore::new(path.into())));
+    }
+    pub fn set_sidecar_dir(&mut self, path: impl Into<PathBuf>) {
+        self.sidecar_dir = Some(path.into());
     }
     pub fn controls(&self) -> &EngineControls {
         &self.controls
@@ -2423,6 +2460,7 @@ mod image_files;
 mod input;
 mod pages;
 mod runtime;
+mod save_encoding;
 mod save_host;
 mod sprites;
 use sprites::compose_presented_scene_snapshot;

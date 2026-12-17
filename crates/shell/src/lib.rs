@@ -154,6 +154,9 @@ impl GameSession {
     pub fn hotspot_hover_pending_at(&self, x: i32, y: i32) -> bool {
         self.host.hotspot_hover_pending_at(x, y)
     }
+    pub fn pointer_poll_generation(&self) -> u64 {
+        self.host.pointer_poll_generation()
+    }
     pub fn on_frame(&mut self) -> FrameOutcome {
         let budget = self.step_budget;
         let phase = self.boot_phase;

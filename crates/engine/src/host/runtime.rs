@@ -138,6 +138,7 @@ impl EngineHost {
         save: &formats::save::SavFile,
     ) -> bool {
         let mut save = save.clone();
+        let sidecar = save_encoding::prepare_sav_for_disk(&mut save, self.is_localized_zh());
         save.thumbnail = self.save_thumbnail.clone();
         if let Some(thumbnail) = &save.thumbnail {
             save.header.thumb_w = thumbnail.width;
@@ -156,6 +157,7 @@ impl EngineHost {
                 return false;
             }
         };
+        save_encoding::write_sidecar(self.sidecar_dir.as_deref(), &bytes, &sidecar);
         match self.storage.write(EXTERNAL_SAVE_NAME, &bytes) {
             Ok(()) => {
                 eprintln!("[SAVE] wrote {}", EXTERNAL_SAVE_NAME);
@@ -179,8 +181,14 @@ impl EngineHost {
                 return None;
             }
         };
+        let sidecar = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes);
         match formats::save::read_sav_with_layout(&bytes, &self.sav_layout) {
-            Ok(save) => {
+            Ok(mut save) => {
+                save_encoding::restore_sav_from_disk(
+                    &mut save,
+                    sidecar.as_ref(),
+                    self.is_localized_zh(),
+                );
                 self.save_description = save
                     .header
                     .description

@@ -72,23 +72,51 @@ public final class MajiroLaunchActivity extends Activity {
             if(request.legacyKey!=null && !request.legacyKey.equals(key.toString())) {
                 throw new IllegalArgumentException(ui.getString(R.string.key_mismatch));
             }
-            File save=new File(getFilesDir(),"games/"+key+"/userdata");
-            if(!save.isDirectory() && !save.mkdirs()) throw new IllegalStateException(ui.getString(R.string.save_dir_failed));
-            File font=new File(getFilesDir(),"NotoSansSC-Regular-v1.ttf");
-            if(!font.isFile()) {
-                File temporary=new File(getFilesDir(),"NotoSansSC-Regular.tmp");
-                try(java.io.InputStream in=getAssets().open("fonts/NotoSansSC-Regular.ttf");java.io.OutputStream out=new java.io.FileOutputStream(temporary)) {
-                    byte[] buffer=new byte[16384];int count;while((count=in.read(buffer))!=-1) out.write(buffer,0,count);
+            File save;
+            try {
+                save = MajiroSaveDir.resolveAndPrepare(root, MajiroSaveDir.DEFAULT_DIR_NAME);
+            } catch (MajiroSaveDir.SaveDirException e) {
+                int msgRes;
+                switch (e.kind) {
+                    case NOT_WRITABLE:
+                        msgRes = R.string.save_dir_unwritable;
+                        break;
+                    case SYMLINK_ESCAPE:
+                        msgRes = R.string.save_dir_escape;
+                        break;
+                    default:
+                        msgRes = R.string.save_dir_failed;
+                        break;
                 }
-                if(!temporary.renameTo(font)) throw new java.io.IOException(ui.getString(R.string.font_install_failed));
+                throw new IllegalStateException(ui.getString(msgRes), e);
             }
+            File legacyDir = new File(getFilesDir(), "games/" + key + "/userdata");
+            File markerFile = new File(getFilesDir(), "games/" + key + "/" + MajiroSaveDir.MIGRATION_MARKER);
+            MajiroSaveDir.MigrationResult migration =
+                    MajiroSaveDir.migrateLegacyIfNeeded(legacyDir, markerFile, save);
+            if (migration.failed > 0) {
+                android.util.Log.e(TAG, "legacy save migration partially failed: copied=" + migration.copied
+                        + " skipped=" + migration.skipped
+                        + " failed=" + migration.failed);
+                throw new IllegalStateException(ui.getString(R.string.save_migration_failed));
+            }
+            if (migration.copied > 0) {
+                android.util.Log.i(TAG, "legacy save migration: copied=" + migration.copied
+                        + " skipped=" + migration.skipped
+                        + " marker=" + migration.markerWritten);
+            }
+            File sidecarDir = new File(getFilesDir(), "save-text-sidecars");
+            File scFont = ensureBundledFont(ui, "fonts/NotoSansSC-Regular.ttf", "NotoSansSC-Regular-v1.ttf");
+            File jpFont = ensureBundledFont(ui, "fonts/NotoSansJP-Regular.ttf", "NotoSansJP-Regular-v1.ttf");
             Intent game=new Intent(this,MajiroActivity.class);
             game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
+            game.putExtra("sidecarDir",sidecarDir.getPath());
             game.putExtra("gameProfile",profile);
             game.putExtra("language",request.legacyLanguage);
             game.putExtra("settingsJson",request.settingsJson);
             game.putExtra("hostLocale",request.locale);
-            game.putExtra("fontPath",font.getPath());
+            game.putExtra("fontPath",scFont.getPath());
+            game.putExtra("jpFontPath",jpFont.getPath());
             startGame(game, MajiroRunningGame.fingerprint(
                     path, profile, request.legacyLanguage, request.settingsJson));
         } catch(Exception | LinkageError e) {
@@ -101,6 +129,35 @@ public final class MajiroLaunchActivity extends Activity {
                     .setPositiveButton(R.string.return_to_tyn,(d,w)->finish())
                     .setOnCancelListener(d->finish()).show();
         }
+    }
+
+    /**
+     * 将 APK 内置字体解压到宿主私有目录（按版本号文件名校验，覆盖升级新增字体时自动补装）。
+     */
+    private File ensureBundledFont(Context ui, String assetPath, String targetName)
+            throws java.io.IOException {
+        File target = new File(getFilesDir(), targetName);
+        if (target.isFile() && target.length() > 0) {
+            return target;
+        }
+        File temporary = new File(getFilesDir(), targetName + ".tmp");
+        try (java.io.InputStream in = getAssets().open(assetPath);
+             java.io.OutputStream out = new java.io.FileOutputStream(temporary)) {
+            byte[] buffer = new byte[16384];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                out.write(buffer, 0, count);
+            }
+        }
+        if (target.exists() && !target.delete()) {
+            temporary.delete();
+            throw new java.io.IOException(ui.getString(R.string.font_install_failed));
+        }
+        if (!temporary.renameTo(target)) {
+            temporary.delete();
+            throw new java.io.IOException(ui.getString(R.string.font_install_failed));
+        }
+        return target;
     }
 
     /** A Majiro game directory holds a readable top-level .arc file or start.mjo. */

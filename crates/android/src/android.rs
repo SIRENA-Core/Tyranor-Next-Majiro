@@ -400,9 +400,13 @@ impl ApplicationHandler<AndroidEvent> for App {
             }
             WindowEvent::Touch(touch_ev) => {
                 let (x, y) = self.logical_pointer((touch_ev.location.x, touch_ev.location.y));
+                let poll_gen = self
+                    .session
+                    .as_ref()
+                    .map_or(0, GameSession::pointer_poll_generation);
                 let inputs = match touch_ev.phase {
                     TouchPhase::Started => {
-                        self.touch.on_start(touch_ev.id, (x, y), Instant::now())
+                        self.touch.on_start(touch_ev.id, (x, y), Instant::now(), poll_gen)
                     }
                     TouchPhase::Moved => self.touch.on_move(touch_ev.id, (x, y)),
                     TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -464,7 +468,8 @@ impl ApplicationHandler<AndroidEvent> for App {
             .touch
             .pending_hover_pos()
             .is_some_and(|(x, y)| session.hotspot_hover_pending_at(x, y));
-        for input in self.touch.before_frame(hover_pending, now) {
+        let poll_gen_before = session.pointer_poll_generation();
+        for input in self.touch.before_frame(hover_pending, poll_gen_before, now) {
             session.on_input(input);
         }
 
@@ -484,10 +489,8 @@ impl ApplicationHandler<AndroidEvent> for App {
             .touch
             .pending_hover_pos()
             .is_some_and(|(x, y)| session.hotspot_hover_pending_at(x, y));
-        let hover_ready_now =
-            self.touch.pending_hover_pos().is_some() && !next_hover_pending;
-        if self.touch.needs_immediate_poll()
-            || hover_ready_now
+        let next_poll_gen = session.pointer_poll_generation();
+        if self.touch.needs_immediate_poll(next_hover_pending, next_poll_gen)
             || self.pending_right_release.is_some()
         {
             el.set_control_flow(ControlFlow::Poll);
@@ -499,7 +502,7 @@ impl ApplicationHandler<AndroidEvent> for App {
                     Instant::now() + Duration::from_micros(micros),
                 ),
             };
-            if let Some(deadline) = self.touch.hover_wait_deadline() {
+            if let Some(deadline) = self.touch.hover_wait_deadline(next_hover_pending) {
                 let capped = deadline.min(Instant::now() + Duration::from_millis(16));
                 flow = match flow {
                     ControlFlow::Poll => ControlFlow::Poll,
@@ -558,6 +561,9 @@ pub fn android_main(android: AndroidApp) {
     let result = (|| -> Result<(), String> {
         let root = PathBuf::from(java.field("gameDir")?);
         let save_dir = PathBuf::from(java.field("saveDir")?);
+        let sidecar_dir_raw = java.field("sidecarDir").unwrap_or_default();
+        let sidecar_dir = (!sidecar_dir_raw.trim().is_empty())
+            .then(|| PathBuf::from(sidecar_dir_raw.trim()));
         let settings = launch_settings::parse(
             &java.field("settingsJson")?,
             &java.field("language")?,
@@ -581,6 +587,9 @@ pub fn android_main(android: AndroidApp) {
         let font_path = java.field("fontPath")?;
         let font = (!font_path.trim().is_empty())
             .then(|| PathBuf::from(font_path.trim()));
+        let jp_font_path = java.field("jpFontPath").unwrap_or_default();
+        let jp_font = (!jp_font_path.trim().is_empty())
+            .then(|| PathBuf::from(jp_font_path.trim()));
         let presentation = patch
             .as_ref()
             .map(|patch| patch.presentation())
@@ -616,10 +625,29 @@ pub fn android_main(android: AndroidApp) {
                 .unwrap_or_else(|| "<none>".to_owned()),
             language.as_str(),
         );
-        let mut host =
-            EngineHost::with_profile(vfs, font.as_deref(), patch, &game_profile)?;
+        let initial_script = if source == "installed"
+            || patch.as_ref().is_some_and(|p| {
+                p.locale()
+                    .is_some_and(|loc| loc.trim().to_ascii_lowercase().starts_with("zh"))
+            })
+        {
+            engine::text::FontScript::SimplifiedChinese
+        } else {
+            engine::text::FontScript::Japanese
+        };
+        let mut host = EngineHost::with_profile_and_script_fonts(
+            vfs,
+            font.as_deref(),
+            jp_font.as_deref(),
+            initial_script,
+            patch,
+            &game_profile,
+        )?;
         log::info!("[PATCH] host_ready_ms={}", started.elapsed().as_millis());
         host.set_save_dir(save_dir.clone());
+        if let Some(dir) = sidecar_dir {
+            host.set_sidecar_dir(dir);
+        }
         let (bgm, voice, se) = settings.master_volumes();
         if let Some(value) = bgm {
             host.set_music_master_volume(value);

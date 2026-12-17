@@ -5,11 +5,14 @@
     <string name="wrong_engine">The request is for a different engine.</string>
     <string name="missing_directory">GAME_DIR is missing or invalid.</string>
     <string name="shared_storage_required">Select a game directory on shared storage.</string>
-    <string name="storage_permission">Majiro needs to read the game directory. Allow access to all files, then return.</string>
+    <string name="storage_permission">Majiro needs access to read the game directory and write saves in its savedata folder. Allow access to all files, then return.</string>
     <string name="open_settings">Open settings</string>
     <string name="unreadable_directory">Cannot read the game directory or Majiro game data (.arc / start.mjo) is missing.</string>
     <string name="key_mismatch">GAME_KEY does not match the game directory.</string>
-    <string name="save_dir_failed">Cannot create the save directory.</string>
+    <string name="save_dir_failed">Cannot create or open the savedata folder in the game directory.</string>
+    <string name="save_dir_unwritable">The savedata folder in the game directory is not writable. Check storage permissions and free space.</string>
+    <string name="save_dir_escape">The savedata path resolves outside the game directory and cannot be used.</string>
+    <string name="save_migration_failed">Some legacy saves could not be migrated into savedata. Launch was stopped to protect existing progress; free up space or check permissions and retry.</string>
     <string name="font_install_failed">Cannot install the bundled font.</string>
     <string name="launch_failed">Majiro launch failed</string>
     <string name="return_to_tyn">Return to TYN</string>

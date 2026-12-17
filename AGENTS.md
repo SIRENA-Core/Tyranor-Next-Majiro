@@ -22,7 +22,7 @@
 
 - **许可与历史边界**：保留上游署名、作者版权、[NOTICE](NOTICE) 与 [AGPL-3.0 全文](LICENSE)（661 行，不得删改或换协议）。[第三方声明](docs/third-party.md)、[TYN 集成说明](docs/tyn-integration.md)与[对齐方案](docs/majiro-emulator-alignment-plan.md)各有适用范围，后续结论写入对应活跃专题；`docs/majiro-emulator-alignment-plan.md` 保留不动。
 - **改动隔离与平台兼容**：开工先核对工作区状态、任务基线与远端，保留已有改动；只改相关文件，新增平台依赖和锁文件变动须说明原因。Android 专用逻辑放在 `android/`、`crates/android/` 及条件编译路径，保持桌面与 WASM 行为。
-- **数据与敏感物红线**：游戏目录严格只读。不得提交游戏封包、脚本、素材、截图、录屏、存档、解包或逆向输出，测试夹具一律使用合成数据。不得提交私钥、keystore、凭据、token、`local.properties`、个人路径、用户名、设备序列号、日志、APK、AAB 或构建目录。文档使用仓库相对路径，设备路径使用虚构示例。
+- **数据与敏感物红线**：游戏目录除 `<游戏根目录>/savedata/` 存档目录外严格只读（禁止改写封包、脚本、素材、补丁或 EXE）。不得提交游戏封包、脚本、素材、截图、录屏、存档、解包或逆向输出，测试夹具一律使用合成数据。不得提交私钥、keystore、凭据、token、`local.properties`、个人路径、用户名、设备序列号、日志、APK、AAB 或构建目录。文档使用仓库相对路径，设备路径使用虚构示例。
 
 ## 2. 源码分叉与兼容改动规则
 
@@ -38,7 +38,8 @@
 
 - **Android 入口与协议版本**：包名 `com.tyranor.next.majiro`，唯一导出入口 `.MajiroLaunchActivity`（`excludeFromRecents`、`taskAffinity=""`），显式 action `com.tyranor.next.majiro.action.RUN`，严禁声明 `MAIN` / `LAUNCHER` 桌面入口；运行组件 `.MajiroActivity` 不导出、独立进程 `:game`、`sensorLandscape`、`singleTask`、`lib_name=majiro`。标准协议版本 `1`，`ENGINE` 为 `majiro`，前缀 `com.tyranor.next.extra.*`；出现任一标准键即走标准分支，禁止用旧键补缺；旧前缀 `com.tyranor.next.majiro.extra.*` 仅保留作手动调试兼容。
 - **外部输入校验与设置合并**：外部输入均按不可信输入校验，协议版本、引擎、目录和身份错误拒绝启动。提示语言（`LOCALE`）与游戏语言独立，`LOCALE` 只影响宿主提示弹窗。可选项非法按缺省处理，`gameLanguage` 缺省 `auto`；`bgmVolume` / `voiceVolume` / `seVolume` 为 `0..100` 整数（越界夹到范围）并映射为宿主音频主音量（0..100 对应引擎 0..1000），在引擎启动时应用，不改写游戏内保存的设置；`textSpeed` / `readTextSpeed` / `autoSpeed` / `stopVoiceOnAdvance` / `screenEffects` / `spriteAnimation` / `quickBar` 只按协议校验并记录，当前无对应宿主级引擎字段，不应用；`quickBar` 无快捷栏实现。其他字段缺省保留游戏内现值。修改协议须同步专题文档与合成测试。
-- **身份推导与私有沙盒**：`GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])`；自动 `profile` 为 `mjo-` + 12 位 hex，来自游戏目录顶层 `.arc` 文件的指纹（小写文件名升序拼接 `name_lower + "\0" + 十进制大小 + "\n"`，无 `.arc` 时用 `start.mjo`），指纹与路径无关、随目录数据变化；旧参数显式 `PROFILE` 合法（`[a-z0-9][a-z0-9_-]{0,63}`）时原样保留。原生引擎侧已知档案名直接采用，否则依次按存档魔数、`.env` 分辨率与 ARC 卷命名判定，默认 `owarusekai` 并记警告。目录须 canonical 化、以 `/storage/` 开头、不在 `Android/data` 或 `Android/obb` 内，且顶层有可读 `.arc` 或 `start.mjo`。仅写宿主私有 `filesDir/games/<GAME_KEY>/userdata/` 中的游戏数据，不得用 `GAME_ID`、显示名或语言替代存档身份。
+- **身份推导与存档位置**：`GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])`；自动 `profile` 为 `mjo-` + 12 位 hex，来自游戏目录顶层 `.arc` 文件的指纹（小写文件名升序拼接 `name_lower + "\0" + 十进制大小 + "\n"`，无 `.arc` 时用 `start.mjo`），指纹与路径无关、随目录数据变化；旧参数显式 `PROFILE` 合法（`[a-z0-9][a-z0-9_-]{0,63}`）时原样保留。原生引擎侧已知档案名直接采用，否则依次按存档魔数、`.env` 分辨率与 ARC 卷命名判定，默认 `owarusekai` 并记警告。目录须 canonical 化、以 `/storage/` 开头、不在 `Android/data` 或 `Android/obb` 内，且顶层有可读 `.arc` 或 `start.mjo`。游戏存档（编号档、快速档、`last`、`external`、`majiro_system.mss`、`majiro_readmark.mss` 与引擎配置）统一写入 `<游戏根目录>/savedata/`（大小写不敏感复用已有目录、校验规范路径不跳出游戏目录、临时文件原子替换、不可写时弹窗报错不回退）；宿主私有 `filesDir/games/<GAME_KEY>/` 仅存放旧 `userdata/` 原件与一次性迁移标记（不覆盖已有 PC 档、失败弹窗阻断启动待重试、成功后不重复导入），`filesDir/save-text-sidecars/` 按存档内容 SHA-256 存放 UTF-8 无损还原侧车（不进 `savedata/`、与路径无关），不得用 `GAME_ID`、显示名或语言替代存档身份。
+- **内置字体按需加载与触控时序**：Android 内置 `NotoSansSC-Regular.ttf` 与 `NotoSansJP-Regular.ttf`（均为静态 400 字重），启动仅立即解析当前语言主字体，另一套内置字体与系统兜底字体按需懒加载且失败仅记录一次，桌面与 WASM 行为不变。触控换到新坐标时先让脚本完成一次热区或指针轮询（带超时兜底）再发左键按下，不写作品或坐标特判。
 
 ## 4. 兼容性与验收原则
 
@@ -51,7 +52,7 @@
 
 ## 5. 仓库导航
 
-- `android/`：Android 宿主工程（`app/build.gradle.kts`、`app/src/main/AndroidManifest.xml`、`MajiroLaunchActivity.java`、`MajiroLaunchRequest.java`、`MajiroProfile.java`、`MajiroActivity.java`）与 JVM 契约测试（`tests/MajiroProfileTest.java`、`MajiroLaunchRequestTest.java`）。
+- `android/`：Android 宿主工程（`app/build.gradle.kts`、`app/src/main/AndroidManifest.xml`、`MajiroLaunchActivity.java`、`MajiroLaunchRequest.java`、`MajiroProfile.java`、`MajiroSaveDir.java`、`MajiroActivity.java`）与 JVM 契约测试（`tests/MajiroProfileTest.java`、`MajiroLaunchRequestTest.java`、`MajiroSaveDirTest.java`）。
 - `crates/android/`：Android 原生库 `libmajiro.so`（包 `majiro-android`，设置合并、目录/补丁选择与平台适配）。
 - `crates/formats/`：Majiro ARC（V1/V2/V3 与分卷）、MJO 脚本、RCT / RC8 图像、SAV / MSS / readmark 存档解析。
 - `crates/vm/`：脚本虚拟机、指令处理、IR 与等待逻辑。
@@ -60,7 +61,7 @@
 - `crates/owarusekai/`、`crates/ruri/`、`crates/paradise/`：桌面程序入口，二进制名 `owarusekai`、`ruri`、`paradise`。
 - `crates/platform-desktop/`、`crates/platform-web/`：桌面（winit + wgpu）与 WASM 浏览器后端。
 - `tools/`：工程工具脚本（`build-android.ps1`、`build-android.sh`、`build-font.py`、`run_checks.py`、`perf_baseline.py`）。
-- `docs/`：活跃文档（`tyn-integration.md`、`build.md`、`third-party.md`）与对齐方案（`majiro-emulator-alignment-plan.md`，保留不动）。
+- `docs/`：活跃文档（`tyn-integration.md`、`installed-localization.md`、`build.md`、`third-party.md`）与对齐方案（`majiro-emulator-alignment-plan.md`，保留不动）。
 - `.github/workflows/build.yml`：CI 检查构建与 `main` 手动签名发布工作流。
 
 ## 6. 按改动范围检查与交付
@@ -71,7 +72,7 @@
 | --- | --- |
 | 仅文档 | 核实出处、相对链接、标题锚点、源码路径与命令参数，运行 `git diff --check` 与 `git diff --cached --check`；本仓库无样本排序脚本，人工核对 `README.md` 作品表，无需构建或设备 |
 | Rust、脚本、资源、存档 | `cargo test --workspace --locked -j 2` 与桌面构建（`cargo build --release --bin owarusekai --bin ruri --bin paradise --locked -j 2`），共享路径检查 WASM（`cargo build -p platform-web --target wasm32-unknown-unknown --locked -j 2`）；按需运行 `python3 tools/run_checks.py` |
-| Android、启动或设置 | 双 ABI 原生库与 APK（`tools/build-android.ps1 -Release` / `tools/build-android.sh --release`），契约相关跑两组 JVM 测试（`MajiroLaunchRequestTest`、`MajiroProfileTest`），检查新旧参数、错误输入、设置校验和后台重启 |
+| Android、启动或设置 | 双 ABI 原生库与 APK（`tools/build-android.ps1 -Release` / `tools/build-android.sh --release`），契约相关跑三组 JVM 测试（`MajiroLaunchRequestTest`、`MajiroProfileTest`、`MajiroSaveDirTest`；`MajiroProfileTest` 在大小写敏感文件系统执行），检查新旧参数、错误输入、设置校验和后台重启 |
 | 运行效果、输入或识别 | 在真机或模拟器验证对应 APK，按集成说明走 TYN 扫描（待主 App 接入）与目标操作并留证，记录未测项；未实测不得写成已测 |
 | 构建与发布配置 | 对照工作流、依赖、ABI、许可资产和版本，跑受影响构建，不能靠实际发布试错 |
 
