@@ -113,7 +113,7 @@ Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 2. 取指纹 SHA-256 前 6 字节的小写 hex（12 字符）。指纹只随目录数据变化，与路径无关。
 3. 原生引擎侧由 `profile` 与游戏数据判定实际引擎档案与逻辑画布尺寸（以 `owarusekai` / `ruri` / `paradise` 三款已知行为基线为基础，画布分辨率与行为代际解耦），判定顺序：
    1. 显式档案名：`profile` 为 `owarusekai`（别名 `owaru`、`ostb`）、`ruri` 或 `paradise`（别名 `fd`）时直接采用；
-   2. 已有存档魔数：`userdata/` 顶层 `majiro_*.sav` 的魔数决定行为代际与存档布局（对应 `ruri` / `paradise` / `owarusekai`，含 `MajiroSavV1.102` 旧布局）；若游戏目录 `.env` 存在有效分辨率（宽高均在 `64..=4096`），一并覆盖逻辑画布尺寸，并按目录中优先级卷情况设置 `arc_priority`；
+   2. 已有存档魔数：`<游戏根目录>/savedata/` 顶层 `majiro_*.sav` 的魔数决定行为代际与存档布局（对应 `ruri` / `paradise` / `owarusekai`，含 `MajiroSavV1.102` 旧布局）；若游戏目录 `.env` 存在有效分辨率（宽高均在 `64..=4096`），一并覆盖逻辑画布尺寸，并按目录中优先级卷情况设置 `arc_priority`；
    3. `.env` 分辨率与 ARC 版本：按优先级顺序读取游戏目录 `.env`（松散 `.env` / `*.env`，或按 `update` → `fastdata` → 其余 `.arc` 顺序扫描顶层 `.arc` 内的 `*.env`）的 `CLIENT_WIDTH` / `CLIENT_HEIGHT`：
       - `1280×720` → 沿用 `ruri`（1280×720，代际 105）；
       - `1024×576` 且存在优先级 ARC 卷（`update`、`fastdata`、`scenario`、`data`、`slowdata`、`stream`、`voice` 及其 1..12 编号卷）→ 沿用 `paradise`（1024×576，代际 105）；
@@ -127,13 +127,14 @@ Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 GAME_KEY = lowercase_hex(SHA-256(profile + NUL + canonicalPath)[0..12])
 ```
 
-UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字符。`profile` 是最终解析后的标识（自动生成的 `mjo-…` 或显式 `PROFILE`），不能直接用 `auto`。游戏目录与路径不变时，重复启动得到相同 `GAME_KEY`；移动或重命名游戏目录会按公式得到新的 `GAME_KEY` 并切到新存档目录，宿主不做迁移，移回原路径可找回旧存档。指纹与路径无关，但 `GAME_KEY` 包含规范路径，两者不要混用。
+UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字符。`profile` 是最终解析后的标识（自动生成的 `mjo-…` 或显式 `PROFILE`），不能直接用 `auto`。当前游戏存档统一存放在 `<游戏根目录>/savedata/`，移动或重命名游戏目录后存档随之保留；`GAME_KEY` 用于定位历史旧私有目录 `filesDir/games/<GAME_KEY>/userdata/` 的一次性迁移来源以及宿主私有迁移标记。指纹与路径无关，但 `GAME_KEY` 包含规范路径，两者不要混用。
 
 ### 目录与语言校验
 
 - 用 `File.getCanonicalFile` 规范化 `GAME_DIR`，要求以 `/storage/` 开头；`/sdcard/` 会解析到真实共享路径。
 - 拒绝 `Android/data/` 和 `Android/obb/` 内目录；要求目录存在且为 Majiro 游戏目录：顶层有可读的 `.arc` 文件（`MajiroArcV1` / `MajiroArcV2` / `MajiroArcV3`，含分卷）或可读的 `start.mjo`。
-- 游戏目录严格只读。存档、系统进度、设置与补丁输出全部写 `filesDir/games/<GAME_KEY>/userdata/`。
+- 游戏目录除 `<游戏根目录>/savedata/` 外严格只读。编号档、快速档、`majiro_last.sav`、`majiro_external.sav`、`majiro_system.mss`、`majiro_readmark.mss` 与引擎配置全部写入 `<游戏根目录>/savedata/`（大小写不敏感复用已有目录、校验规范路径位于游戏目录内、临时文件原子替换、目录不可写时明确弹窗报错不回退私有目录）。宿主私有 `filesDir/games/<GAME_KEY>/` 仅保留旧版 `userdata/` 原件与一次性迁移标记 `migrated-to-game-dir`（迁移只复制缺失文件、不覆盖已有 PC 档、失败可重试、成功后不重复导入）。
+- 存档二进制格式与 PC 对齐：时间使用文件修改时间与设备本地时区；写盘时中文汉化模式将 UTF-8 说明、历史（40,000 字节定长 `history_buf`）与字符串变量转为 GBK（不可编码字符安全替换为 `?`，不改变结构长度），日文模式保留 CP932；读盘同时兼容 GBK、CP932 与此前写出的 UTF-8 旧档。
 - `ja` 忽略两类补丁。若原始归档本身已被玩家替换，宿主无法恢复缺失的原版数据。
 - `auto` 和 `zh-CN` 先加载按名称排序的第一个含 `patch.toml` 的一级子目录，缺失或加载失败时再按文件名顺序检查顶层常规 EXE，选择首个通过容器、机制、脚本与归档验证的候选。两种来源不叠加。没有可用来源时 `auto` 记录原因并使用原版，`zh-CN` 报错。
 - 现成汉化的内嵌卷参与画布判定和资源查找，配套脚本沿用源指令地址。仅增加 EXE 不影响 GAME_KEY。详见[兼容范围与存档](installed-localization.md)。
@@ -150,7 +151,7 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 ## 出错时
 
 - 协议不符（`ENGINE`、版本、`GAME_DIR`）：弹窗说明原因并返回；`PROTOCOL_VERSION` 大于 `1` 提示更新宿主。
-- 目录校验失败（不存在、不在 `/storage/`、位于 `Android/data` 或 `Android/obb`、缺少可读 `.arc` 与 `start.mjo`）：拒绝启动并提示。
+- 目录校验失败（不存在、不在 `/storage/`、位于 `Android/data` 或 `Android/obb`、缺少可读 `.arc` 与 `start.mjo`）或 `savedata/` 不可写 / 符号链接跳出游戏目录：拒绝启动并弹窗提示，不回退到私有目录。
 - `zh-CN` 找不到可加载的现成汉化或 `patch.toml` 时，弹窗说明两类来源并拒绝启动。
 - 旧参数 `PROFILE` 不合命名规则，或传入的 `GAME_KEY` 与推导结果不一致：拒绝启动并提示。
 - `auto` 在两种中文来源均不可用时回退原版并记日志。
