@@ -1,20 +1,21 @@
 # 变更记录
 
-## 未发布
+## 0.1.0（versionCode 3）
+
+首个发布版本：给 Tyranor Next 用的 Majiro 引擎外置宿主 APK。宿主没有桌面入口，只接受 TYN（或调试时 `adb`）按显式 Intent 拉起；游戏目录除 `savedata/` 存档目录外只读，存档统一写在游戏根目录 `savedata/`。引擎基于原 ReMajiro（luoyily/ReMajiro）分叉，由 SIRENA-Core 独立维护，保留 AGPL-3.0。
+
+### 本版重点
 
 - **统一存档至 `<游戏根目录>/savedata/`（与 PC 格式一致）**：编号档、快速档、`majiro_last.sav`、`majiro_external.sav`、`majiro_system.mss`、`majiro_readmark.mss` 与引擎配置统一写入游戏根目录 `savedata/`（大小写不敏感复用、规范路径越界校验、临时文件原子替换、不可写弹窗报错不回退），其余游戏文件保持只读；移动或改名游戏目录、卸载重装均不丢档。旧私有目录 `filesDir/games/<GAME_KEY>/userdata/` 自动一次性迁移缺失文件（不覆盖已有 PC 档、保留原件、部分失败弹窗阻断启动以便重试、成功后不重复导入）。写盘按简体中文来源与日文模式分别使用 GBK（缺失字符先语义等价替代如 `・`→`·`、`〜`→`～`，余用 `?`）与 CP932；本机另在宿主私有 `filesDir/save-text-sidecars/` 按存档内容 SHA-256 保留 UTF-8 无损还原侧车，无侧车时自动回退编码启发式，并在中文与 `ja` 模式下双向兼容读/重存。
 - **文字缩放修复与内置 Noto Sans JP 按需懒加载**：将文字光栅缩放改为单次 4x 高分辨率精确二维面积平均重采样（保留亚像素偏移，`anti=false` 同步防断笔），修复字符断笔、冒号糊成一团与笔画粗细不均；`cell_metrics` 可用高度调整为 `cell_height` 改善纵横比且不改变换行、字格推进、注音与阴影偏移。Android 新增内置 `NotoSansJP-Regular.ttf`（静态 400 字重，SIL OFL 1.1），按每段文字来源（原文 CP932 优先 JP、译文 UTF-8 优先 SC）选主字体并互为缺字回退，启动仅立即解析当前主字体，另一内置字体与系统兜底字体按需懒加载且失败只试一次，覆盖升级自动补装。
 - **Android 触屏首次单击脚本自轮询按钮修复**：通过 `pointer_poll_generation` 追踪脚本 `$mouse_x`/`$mouse_y` 与热区轮询，触点换到新坐标时先让脚本完成一次指针移动轮询（不轮询时由 35ms 上限兜底）再发左键按下，修复脚本自轮询底栏按钮首次单击只悬停不触发的问题，同时保持同坐标零延迟推进、快速轻点不丢不重与滑块拖动连续响应。
 - **现成汉化兼容**：支持静态读取一种通过 Enigma Virtual Box 封装、由配套 MJO 和 TXT 提供翻译的现成汉化（原样放入目录即可，不运行 Windows 程序或加载 DLL；加密或加壳汉化不支持且不解密，按无汉化处理）。`auto`/`zh-CN` 优先可加载的 `patch.toml`，其次受支持的现成汉化，`ja` 忽略两类补丁；保留源指令偏移与存档兼容，支持译文重新分行、UTF-8 与 Shift-JIS 拼接防乱码、设备本地时区存档时间及 Android 确认框选择。
-
-## 0.1.0（versionCode 3）
-
-首个发布版本：给 Tyranor Next 用的 Majiro 引擎外置宿主 APK。宿主没有桌面入口，只接受 TYN（或调试时 `adb`）按显式 Intent 拉起；游戏目录只读，存档写在宿主私有目录。引擎基于原 ReMajiro（luoyily/ReMajiro）分叉，由 SIRENA-Core 独立维护，保留 AGPL-3.0。
+- **新应用图标**：新增自适应图标（foreground / background）与 mdpi～xxxhdpi 方形、圆形图标，只在 application 上设置 `icon` / `roundIcon`，不新增桌面入口。
 
 ### 新增 Tyranor Next Android 外置宿主
 
 - 支持 TYN 标准启动协议 v1（`PROTOCOL_VERSION = 1`，`ENGINE = majiro`），解析标准前缀 `com.tyranor.next.extra.*` 下的 `GAME_DIR`、`SETTINGS_JSON`、`LOCALE` 等 extras；旧参数前缀 `com.tyranor.next.majiro.extra.*`（`GAME_DIR`、`LANGUAGE`、`PROFILE`、`GAME_KEY`）保留，便于手动 `adb` 调试。
-- 游戏身份与存档沙盒：`GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])`；自动 `profile` 为 `mjo-` + 12 位 hex，由游戏目录顶层 `.arc` 文件（无 `.arc` 时用 `start.mjo`）的文件名与大小指纹生成；旧参数可显式指定合法 `PROFILE`。存档、系统进度、已读标记与设置全部写入宿主私有 `filesDir/games/<GAME_KEY>/userdata/`。
+- 游戏身份与存档沙盒：`GAME_KEY = lowercase_hex(SHA-256(profile + "\0" + canonicalPath)[0..12])`；自动 `profile` 为 `mjo-` + 12 位 hex，由游戏目录顶层 `.arc` 文件（无 `.arc` 时用 `start.mjo`）的文件名与大小指纹生成；旧参数可显式指定合法 `PROFILE`。存档、系统进度、已读标记与设置统一写入 `<游戏根目录>/savedata/`（见上文）。
 - 目录与权限校验：宿主自行 canonical 化 `GAME_DIR`，要求 `/storage/` 前缀、不在 `Android/data` 与 `Android/obb` 内，且顶层有可读 `.arc` 或 `start.mjo`；游戏目录只读，宿主自行申请「所有文件访问」权限。
 - `SETTINGS_JSON`：`gameLanguage` 决定是否挂载补丁目录（游戏目录一级子目录中按名称排序第一个含 `patch.toml` 的目录）；`bgmVolume` / `voiceVolume` / `seVolume` 映射为宿主音频主音量（0..100 对应引擎 0..1000），在引擎启动时应用；`textSpeed` / `readTextSpeed` / `autoSpeed` / `stopVoiceOnAdvance` / `screenEffects` / `spriteAnimation` / `quickBar` 按协议校验后仅记录不应用（当前无对应宿主级引擎字段），无快捷栏实现。
 - 后台重启动：记录上次启动参数（目录、档案、旧键语言与设置原文）；游戏进程存活且参数相同则回到原会话，参数变化则结束 `:game` 进程后按新参数重启，进程已被回收则重新启动；进后台时落盘一次系统进度。
