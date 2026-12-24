@@ -7,6 +7,10 @@ pub const ANDROID_KEYCODE_MENU: u32 = 82;
 
 const HOVER_WAIT_TIMEOUT: Duration = Duration::from_millis(120);
 const SCRIPT_POLL_WAIT_TIMEOUT: Duration = Duration::from_millis(35);
+/// 兜底超时按 60fps 估算。低帧率时热区的 `on_leave` / `on_enter` 各占一帧，只看挂钟会在悬停
+/// 完成前就按下，被脚本当成点在空白处；因此还要求已处理的帧数达到同等水平。
+const HOVER_WAIT_MIN_FRAMES: u32 = 8;
+const SCRIPT_POLL_WAIT_MIN_FRAMES: u32 = 1;
 const DRAG_FLUSH_THRESHOLD_PX: i32 = 8;
 
 /// 判断 winit 键盘事件是否来自 Android 系统返回键或菜单键。
@@ -50,6 +54,8 @@ enum TouchStage {
 pub struct TouchTapSequencer {
     stage: Option<TouchStage>,
     last_dispatched_pos: Option<(i32, i32)>,
+    /// 当前触点已等待的帧数。
+    waited_frames: u32,
 }
 
 impl TouchTapSequencer {
@@ -57,6 +63,7 @@ impl TouchTapSequencer {
         Self {
             stage: None,
             last_dispatched_pos: None,
+            waited_frames: 0,
         }
     }
 
@@ -130,6 +137,7 @@ impl TouchTapSequencer {
         }
         let needs_move_poll = self.last_dispatched_pos != Some(pos);
         self.last_dispatched_pos = Some(pos);
+        self.waited_frames = 0;
         self.stage = Some(TouchStage::HoverWait {
             id,
             origin: pos,
@@ -216,9 +224,10 @@ impl TouchTapSequencer {
     }
 
     /// 每帧 `session.on_frame()` 之前调用：
-    /// - 命中引擎热区时，等待 `hover_pending == false` 或达到 `HOVER_WAIT_TIMEOUT`；
+    /// - 命中引擎热区时，等待 `hover_pending == false`，或同时达到 `HOVER_WAIT_TIMEOUT` 与
+    ///   `HOVER_WAIT_MIN_FRAMES`；
     /// - 触点换到新位置时，等待脚本至少轮询一次指针（`poll_gen != poll_gen_at_start`）
-    ///   或达到 `SCRIPT_POLL_WAIT_TIMEOUT`；
+    ///   或同时达到 `SCRIPT_POLL_WAIT_TIMEOUT` 与 `SCRIPT_POLL_WAIT_MIN_FRAMES`；
     /// - 就绪后产出左键按下；若为快速轻点则在下一帧产出左键抬起。
     pub fn before_frame(
         &mut self,
@@ -237,14 +246,16 @@ impl TouchTapSequencer {
                 ..
             }) => {
                 let elapsed = now.saturating_duration_since(started_at);
-                if hover_pending {
-                    if elapsed < HOVER_WAIT_TIMEOUT {
-                        return Vec::new();
-                    }
-                } else if needs_move_poll
-                    && poll_gen == poll_gen_at_start
-                    && elapsed < SCRIPT_POLL_WAIT_TIMEOUT
-                {
+                let keep_waiting = if hover_pending {
+                    elapsed < HOVER_WAIT_TIMEOUT || self.waited_frames < HOVER_WAIT_MIN_FRAMES
+                } else {
+                    needs_move_poll
+                        && poll_gen == poll_gen_at_start
+                        && (elapsed < SCRIPT_POLL_WAIT_TIMEOUT
+                            || self.waited_frames < SCRIPT_POLL_WAIT_MIN_FRAMES)
+                };
+                if keep_waiting {
+                    self.waited_frames = self.waited_frames.saturating_add(1);
                     return Vec::new();
                 }
                 self.last_dispatched_pos = Some(pos);
@@ -440,6 +451,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn low_frame_rate_tap_still_leaves_enters_and_clicks_in_order() {
+        let mut host = EngineHost::new(Vfs::from_memory(Vec::new()).expect("memory vfs"));
+        let (ctx, depth) = (0, 3);
+        host.set_frame_input_callbacks(
+            ctx,
+            depth,
+            FrameInputCallbacks { event_a: 0xA, event_b: 0, event_c: 0, key_event: 0 },
+        );
+        for id in 1..=2 {
+            host.add_hotspot(
+                ctx,
+                depth,
+                Hotspot {
+                    id,
+                    x: 0,
+                    y: id * 100,
+                    width: 100,
+                    height: 50,
+                    on_enter: 0xE,
+                    on_leave: 0x1,
+                    on_click: 0xC,
+                    group: -1,
+                },
+            );
+        }
+        let mut seq = TouchTapSequencer::new();
+        let mut now = Instant::now();
+        let mut fired = Vec::new();
+        for (touch, y) in [(1, 110), (2, 210)] {
+            for input in seq.on_start(touch, (10, y), now, host.pointer_poll_generation()) {
+                host.deliver_input(input);
+            }
+            assert!(seq.on_end(touch, (10, y)).is_empty());
+            // 每帧 130ms，且脚本隔帧才检查一次热区：挂钟早已超过兜底时间。
+            for frame in 0..10 {
+                let pending = seq
+                    .pending_hover_pos()
+                    .is_some_and(|(x, y)| host.hotspot_hover_pending_at(x, y));
+                for input in seq.before_frame(pending, host.pointer_poll_generation(), now) {
+                    host.deliver_input(input);
+                }
+                host.begin_scheduler_tick();
+                if frame % 2 == 1 {
+                    if let Some(event) = host.hotspot_process(ctx, depth) {
+                        fired.push((event.callback_hash, *event.args.last().unwrap()));
+                    }
+                }
+                now += Duration::from_millis(130);
+            }
+        }
+        assert_eq!(fired, vec![(0xE, 1), (0xC, 1), (0x1, 1), (0xE, 2), (0xC, 2)]);
+    }
+
     fn summarize(inputs: Vec<Input>) -> Vec<(&'static str, i32, i32)> {
         inputs
             .into_iter()
@@ -509,9 +574,11 @@ mod tests {
         );
         assert_eq!(summarize(seq.cancel_all()), vec![("left_up", 120, 200)]);
 
-        // 兜底超时：引擎热区 hover 一直未就绪时，超过 HOVER_WAIT_TIMEOUT 放行按下。
+        // 兜底超时：引擎热区 hover 一直未就绪时，满 HOVER_WAIT_TIMEOUT 且帧数足够才放行按下。
         let _ = seq.on_start(4, (50, 60), t0, 11);
-        assert!(seq.before_frame(true, 11, t0 + Duration::from_millis(50)).is_empty());
+        for _ in 0..HOVER_WAIT_MIN_FRAMES {
+            assert!(seq.before_frame(true, 11, t0 + Duration::from_millis(50)).is_empty());
+        }
         assert_eq!(
             summarize(seq.before_frame(true, 11, t0 + HOVER_WAIT_TIMEOUT)),
             vec![("left_down", 50, 60)]

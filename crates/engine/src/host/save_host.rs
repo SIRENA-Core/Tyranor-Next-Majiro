@@ -1225,6 +1225,20 @@ mod tests {
             assert_eq!(save_encoding::decode_save_text(&gbk, true, None), sample);
         }
 
+        // 2b. 几乎没有假名的连续汉字 CP932 文本不能误判成 GBK（、。按 GBK 会解成 丄丅）
+        for sample in ["亜哀愛、悪握圧扱。", "暗案以位依、委意易異。", "一右雨円王音"] {
+            let (sjis, _, unmappable) = SHIFT_JIS.encode(sample);
+            assert!(!unmappable, "{sample}");
+            assert_eq!(
+                save_encoding::classify_non_utf8(&sjis),
+                save_encoding::TextEncodingGuess::SjisStrong,
+                "expected SjisStrong for {sample}"
+            );
+            for prefer_gbk in [false, true] {
+                assert_eq!(save_encoding::decode_save_text(&sjis, prefer_gbk, None), sample);
+            }
+        }
+
         // 3. 单字 GBK 扩展区（澪/栞/冴/囧）在同存档中文上下文倾向辅助下正确解为中文
         for ch in ["澪", "栞", "冴", "囧"] {
             let (gbk, _, _) = encoding_rs::GBK.encode(ch);

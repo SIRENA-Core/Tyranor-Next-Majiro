@@ -648,6 +648,18 @@ impl EngineHost {
         eprintln!("[SCENE] script_reset ctx={context_id} depth={frame_depth}");
     }
     pub(super) fn snapshot_input_impl(&mut self) {
+        // 输入按上一帧的时钟打点；单帧超过 60ms（低帧率、加载卡顿）时，按下沿会在首次采样前
+        // 就过期而整次丢失。因此有效期从首次采样算起，保证每次按下至少被观测一次。
+        let sampled_at = self.clock_timestamp_ms.max(1);
+        for (unsampled, pressed_ms) in self
+            .key_live_unsampled
+            .iter_mut()
+            .zip(self.key_live_pressed_ms.iter_mut())
+        {
+            if std::mem::take(unsampled) && *pressed_ms != 0 {
+                *pressed_ms = sampled_at;
+            }
+        }
         self.key_snapshot_held = self.key_live_held;
         self.key_snapshot_pressed_ms = self.key_live_pressed_ms;
         self.input_snapshot_generation = self.input_snapshot_generation.wrapping_add(1);
@@ -748,6 +760,7 @@ impl EngineHost {
         }
     }
     fn stamp_live_edge(&mut self, index: usize) {
+        self.key_live_unsampled[index] = true;
         self.key_live_pressed_ms[index] = if self.clock_timestamp_ms == 0 {
             1
         } else {
@@ -1294,6 +1307,34 @@ mod tests {
         press(&mut host, PointerButton::Left, false);
         host.snapshot_input_impl();
         assert!(!host.four_key_wait_active_impl());
+    }
+    #[test]
+    fn press_edge_survives_slow_frame_until_first_snapshot() {
+        for button in [PointerButton::Left, PointerButton::Right] {
+            let latch = usize::from(button == PointerButton::Right);
+            let mut host = test_host();
+            host.clock_timestamp_ms = 1_000;
+            press(&mut host, button, true);
+            // 下一帧才采样，已超过 60ms 有效期。
+            host.clock_timestamp_ms = 1_500;
+            host.snapshot_input_impl();
+            assert!(host.snapshot_button_edges[latch]);
+            press(&mut host, button, false);
+            // 只计一次，不会在后续快照里重复触发。
+            host.clock_timestamp_ms = 1_510;
+            host.snapshot_input_impl();
+            assert!(!host.snapshot_button_edges[latch]);
+        }
+        // 键盘沿：首次采样后仍按 60ms 过期。
+        let mut host = test_host();
+        host.clock_timestamp_ms = 1_000;
+        key(&mut host, 0x21, true);
+        host.clock_timestamp_ms = 1_200;
+        host.snapshot_input_impl();
+        assert!(host.snapshot_edge_recent(INDEX_PGUP, 60));
+        host.clock_timestamp_ms = 1_270;
+        host.snapshot_input_impl();
+        assert!(!host.snapshot_edge_recent(INDEX_PGUP, 60));
     }
     #[test]
     fn mouse_click_buffer_is_consumed_once() {
