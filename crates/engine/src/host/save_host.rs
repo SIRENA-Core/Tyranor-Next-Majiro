@@ -40,7 +40,7 @@ impl EngineHost {
         self.save_last_command_active = true;
         let name = self.save_slot_name(slot);
         let mut save = save.clone();
-        let sidecar = save_encoding::prepare_sav_for_disk(&mut save, self.is_localized_zh());
+        let sidecar = self.prepare_sav_text(&mut save);
         save.thumbnail = self.save_thumbnail.clone();
         if let Some(thumbnail) = &save.thumbnail {
             save.header.thumb_w = thumbnail.width;
@@ -247,11 +247,7 @@ impl EngineHost {
         let sidecar = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes);
         match read_sav_with_layout(&bytes, &layout) {
             Ok(mut save) => {
-                save_encoding::restore_sav_from_disk(
-                    &mut save,
-                    sidecar.as_ref(),
-                    self.is_localized_zh(),
-                );
+                self.restore_sav_text(&mut save, sidecar.as_ref());
                 self.save_description = save_encoding::nul_trim(&save.header.description).to_vec();
                 self.save_thumbnail = save.thumbnail.clone();
                 Some(save)
@@ -358,10 +354,11 @@ impl EngineHost {
         let text = if let Some(orig) = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes)
             .and_then(|sc| sc.description)
         {
-            save_encoding::decode_save_text(&orig, self.is_localized_zh(), None)
+            self.description_text(&orig)
         } else {
             let desc_raw = save_encoding::nul_trim(&header.description);
-            let bias = if crate::text::unicode_override_text(desc_raw).is_none()
+            let bias = if !self.text_renderer.has_char_restore()
+                && crate::text::unicode_override_text(desc_raw).is_none()
                 && matches!(
                     save_encoding::classify_non_utf8(desc_raw),
                     save_encoding::TextEncodingGuess::Ambiguous
@@ -374,7 +371,7 @@ impl EngineHost {
             } else {
                 None
             };
-            save_encoding::decode_save_text(&header.description, self.is_localized_zh(), bias)
+            self.save_text(&header.description, bias)
         };
         self.remember_save_description_bytes(&text);
         text
@@ -414,7 +411,31 @@ impl EngineHost {
             .is_some_and(save_encoding::is_zh_gbk_locale)
     }
     pub(super) fn description_text(&self, raw: &[u8]) -> String {
-        save_encoding::decode_save_text(raw, self.is_localized_zh(), None)
+        self.save_text(raw, None)
+    }
+    /// 字符替换型汉化的存档与 PC 原版相同，始终是 CP932 字节，不做 GBK 猜测。
+    fn save_text(&self, raw: &[u8], bias: Option<bool>) -> String {
+        if self.text_renderer.has_char_restore() {
+            let raw = nul_trim(raw);
+            return crate::text::unicode_override_text(raw)
+                .map_or_else(|| sjis_to_string(raw), str::to_owned);
+        }
+        save_encoding::decode_save_text(raw, self.is_localized_zh(), bias)
+    }
+    pub(super) fn prepare_sav_text(&self, save: &mut SavFile) -> save_encoding::SaveTextSidecar {
+        if self.text_renderer.has_char_restore() {
+            return save_encoding::prepare_sav_for_disk_as(save, false);
+        }
+        save_encoding::prepare_sav_for_disk(save, self.is_localized_zh())
+    }
+    pub(super) fn restore_sav_text(
+        &self,
+        save: &mut SavFile,
+        sidecar: Option<&save_encoding::SaveTextSidecar>,
+    ) {
+        if sidecar.is_some() || !self.text_renderer.has_char_restore() {
+            save_encoding::restore_sav_from_disk(save, sidecar, self.is_localized_zh());
+        }
     }
     pub(super) fn remember_save_description_bytes(&mut self, text: &str) {
         self.last_save_meta_bytes = vm::Value::string_text(text)
@@ -1291,6 +1312,47 @@ mod tests {
         let recs2 = read_history_recs_from_end(&loaded2.header.text_state_blob);
         assert_eq!(recs2[0], "澪".as_bytes());
         assert_eq!(recs2[1], "“喆”先生与咲良".as_bytes());
+    }
+
+    #[test]
+    fn char_table_games_keep_cp932_saves_in_pc_form() {
+        let store = Arc::new(MemoryStore::new());
+        let mut host = test_host();
+        host.set_save_store(store.clone());
+        host.set_char_restore(crate::char_restore::CharRestore::new(vec![('澪', '你')]));
+        // 单看字节会被判成 GBK 中文的文本，在这类游戏里仍是脚本原有的 CP932 字节。
+        let (title, _, _) = encoding_rs::GBK.encode("我买了個包");
+        let decoded = sjis_to_string(&title);
+        let mut header = SavHeader::new(&SavLayout::OWARUSEKAI);
+        header.description[..title.len()].copy_from_slice(&title);
+        push_history_rec(&mut header.text_state_blob, &title);
+        let mut pc = SavFile {
+            header,
+            thumbnail: None,
+            script_state: vec![Default::default()],
+            global_slot_heads: Vec::new(),
+            thread_slot_heads: Vec::new(),
+            local_slot_heads: Vec::new(),
+            globals: vec![SerValue::String(Arc::from(title.as_ref()))],
+            thread_globals: Vec::new(),
+            locals: Vec::new(),
+        };
+        let raw = write_sav_with_layout(&mut pc, &SavLayout::OWARUSEKAI).unwrap();
+        store.write("majiro_0001.sav", &raw).unwrap();
+        assert_eq!(host.save_read_meta_impl(1), decoded);
+        let mut loaded = host.save_read_slot_impl(1).unwrap();
+        assert_eq!(nul_trim(&loaded.header.description), title.as_ref());
+        assert_eq!(read_history_recs_from_end(&loaded.header.text_state_blob)[0], title.as_ref());
+        // 运行期转成 UTF-8 的字符串写盘时仍回到 CP932，而且存的是未还原的脚本文字。
+        loaded.globals = vec![SerValue::String(Arc::from("澪".as_bytes()))];
+        assert!(host.save_write_slot_impl(2, &loaded, &MssFile::default()));
+        let raw = store.read("majiro_0002.sav").unwrap().unwrap();
+        let saved = read_sav_with_layout(&raw, &SavLayout::OWARUSEKAI).unwrap();
+        assert_eq!(nul_trim(&saved.header.description), title.as_ref());
+        match &saved.globals[0] {
+            SerValue::String(b) => assert_eq!(nul_trim(b), SHIFT_JIS.encode("澪").0.as_ref()),
+            _ => panic!("expected string"),
+        }
     }
 
     #[test]

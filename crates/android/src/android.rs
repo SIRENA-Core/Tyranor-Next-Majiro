@@ -571,6 +571,7 @@ pub fn android_main(android: AndroidApp) {
         let language = settings.game_language();
         let profile_value = java.field("gameProfile")?;
         let started = Instant::now();
+        let mut char_restore = None;
         let (patch, overlay, source) = match patch_select::select(&root, language)? {
             patch_select::Source::Original => (None, None, "original"),
             patch_select::Source::Patch(patch) => (Some(patch), None, "patch.toml"),
@@ -579,6 +580,11 @@ pub fn android_main(android: AndroidApp) {
                     log::info!("[SCRIPT] {name:?} paired={paired}");
                 });
                 (None, Some(overlay), "installed")
+            }
+            patch_select::Source::CharTable(restore) => {
+                log::info!("[PATCH] char table entries={}", restore.len());
+                char_restore = Some(restore);
+                (None, None, "char-table")
             }
         };
         log::info!("[PATCH] source={source} selection_ms={}", started.elapsed().as_millis());
@@ -625,7 +631,7 @@ pub fn android_main(android: AndroidApp) {
                 .unwrap_or_else(|| "<none>".to_owned()),
             language.as_str(),
         );
-        let initial_script = if source == "installed"
+        let initial_script = if matches!(source, "installed" | "char-table")
             || patch.as_ref().is_some_and(|p| {
                 p.locale()
                     .is_some_and(|loc| loc.trim().to_ascii_lowercase().starts_with("zh"))
@@ -644,6 +650,9 @@ pub fn android_main(android: AndroidApp) {
             &game_profile,
         )?;
         log::info!("[PATCH] host_ready_ms={}", started.elapsed().as_millis());
+        if let Some(restore) = char_restore {
+            host.set_char_restore(restore);
+        }
         host.set_save_dir(save_dir.clone());
         if let Some(dir) = sidecar_dir {
             host.set_sidecar_dir(dir);

@@ -15,6 +15,7 @@ macro_rules! eprintln {
 pub mod audio;
 pub mod audio_out;
 pub mod boot;
+pub mod char_restore;
 pub mod diag;
 pub mod engine_controls;
 pub mod fontpatch;

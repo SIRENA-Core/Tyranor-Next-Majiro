@@ -668,7 +668,6 @@ fn ser_values_need_gbk(values: &[SerValue]) -> bool {
 }
 
 pub(crate) fn prepare_sav_for_disk(save: &mut SavFile, use_gbk: bool) -> SaveTextSidecar {
-    let mut sidecar = SaveTextSidecar::default();
     let history_records_parsed = parse_history_records_from_end(&save.header.text_state_blob);
     let effective_gbk = use_gbk
         || compute_save_gbk_bias(save) == Some(true)
@@ -679,6 +678,13 @@ pub(crate) fn prepare_sav_for_disk(save: &mut SavFile, use_gbk: bool) -> SaveTex
         || ser_values_need_gbk(&save.globals)
         || ser_values_need_gbk(&save.thread_globals)
         || ser_values_need_gbk(&save.locals);
+    prepare_sav_for_disk_as(save, effective_gbk)
+}
+
+/// 按已确定的编码写盘，不再根据存档内容推断。
+pub(crate) fn prepare_sav_for_disk_as(save: &mut SavFile, effective_gbk: bool) -> SaveTextSidecar {
+    let mut sidecar = SaveTextSidecar::default();
+    let history_records_parsed = parse_history_records_from_end(&save.header.text_state_blob);
 
     let (encoded_desc, orig_desc) =
         encode_pc_description_slice(&save.header.description, effective_gbk);

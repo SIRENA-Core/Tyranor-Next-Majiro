@@ -684,6 +684,9 @@ impl EngineHost {
     pub fn set_save_dir(&mut self, path: impl Into<PathBuf>) {
         self.set_save_store(Arc::new(FsStore::new(path.into())));
     }
+    pub fn set_char_restore(&mut self, restore: crate::char_restore::CharRestore) {
+        self.text_renderer.set_char_restore(restore);
+    }
     pub fn set_sidecar_dir(&mut self, path: impl Into<PathBuf>) {
         self.sidecar_dir = Some(path.into());
     }

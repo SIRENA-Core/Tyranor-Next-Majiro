@@ -385,6 +385,8 @@ pub struct TextRenderer {
     default_pseudo_bold: bool,
     font_anti: bool,
     glyph_cache: HashMap<GlyphRasterKey, std::sync::Arc<RasterGlyph>>,
+    /// 字符替换型汉化的还原表；只影响绘制与排版，不改动任何脚本字节。
+    char_restore: Option<crate::char_restore::CharRestore>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphRasterKey {
@@ -582,10 +584,20 @@ impl TextRenderer {
             default_pseudo_bold: false,
             font_anti: crate::diag::env_knob_bool("OSTB_FONT_ANTI", true),
             glyph_cache: HashMap::new(),
+            char_restore: None,
         }
     }
     pub fn set_legacy_font_defaults(&mut self, legacy: bool) {
         self.legacy_font_defaults = legacy;
+    }
+    pub fn set_char_restore(&mut self, restore: crate::char_restore::CharRestore) {
+        self.char_restore = Some(restore);
+    }
+    pub(crate) fn has_char_restore(&self) -> bool {
+        self.char_restore.is_some()
+    }
+    pub(crate) fn restore_chars(&self, text: &str) -> Option<String> {
+        self.char_restore.as_ref()?.restore(text)
     }
     pub fn set_font_weight(&mut self, weight: u16) {
         self.set_default_pseudo_bold(crate::fontpatch::weight_is_bold(weight));
@@ -707,6 +719,11 @@ impl TextRenderer {
         readable
     }
     fn push_text_with_script(&mut self, text: &str, script: FontScript) {
+        let restored = self.restore_chars(text);
+        let (text, script) = match restored.as_deref() {
+            Some(text) => (text, FontScript::SimplifiedChinese),
+            None => (text, script),
+        };
         if text.is_empty() {
             return;
         }
@@ -1389,6 +1406,11 @@ impl TextRenderer {
         presentation_scale: u32,
         script: FontScript,
     ) -> (bool, Option<PresentationText>) {
+        let restored = self.restore_chars(text);
+        let (text, script) = match restored.as_deref() {
+            Some(text) => (text, FontScript::SimplifiedChinese),
+            None => (text, script),
+        };
         if text.is_empty() {
             return (false, None);
         }
@@ -2529,6 +2551,33 @@ mod tests {
         bold.pseudo_bold = true;
         renderer.set_default_pseudo_bold(false);
         assert!(renderer.dilate_for(&bold));
+    }
+
+    #[test]
+    fn char_restore_changes_glyphs_but_not_source_text() {
+        let mut renderer = TextRenderer::disabled();
+        renderer.set_char_restore(crate::char_restore::CharRestore::new(vec![
+            ('亜', '你'),
+            ('唖', '\u{200B}'),
+            ('「', '「'),
+        ]));
+        renderer.configure(1, 0, 0, 400, 400);
+        let bytes = encoding_rs::SHIFT_JIS.encode("「亜唖亜").0;
+        // 返回值供历史等逻辑使用，保持脚本原文。
+        assert_eq!(renderer.consume_line(&bytes), "「亜唖亜");
+        let drawn: String = renderer.dialogue.pending.iter().map(|g| g.ch).collect();
+        assert_eq!(drawn, "「你你");
+        assert!(renderer
+            .dialogue
+            .pending
+            .iter()
+            .all(|g| g.script == FontScript::SimplifiedChinese));
+        renderer.dialogue.pending.clear();
+        let bytes = encoding_rs::SHIFT_JIS.encode("亜です").0;
+        renderer.consume_line(&bytes);
+        let drawn: String = renderer.dialogue.pending.iter().map(|g| g.ch).collect();
+        assert_eq!(drawn, "亜です");
+        assert_eq!(renderer.dialogue.pending[0].script, FontScript::Japanese);
     }
 
     #[test]
