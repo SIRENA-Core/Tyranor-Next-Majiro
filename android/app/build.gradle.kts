@@ -14,8 +14,8 @@ android {
         applicationId = "com.tyranor.next.majiro"
         minSdk = 30
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.0"
+        versionCode = 4
+        versionName = "0.1.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildTypes { release { isMinifyEnabled = false } }

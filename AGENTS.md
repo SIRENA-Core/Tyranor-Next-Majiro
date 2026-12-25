@@ -18,7 +18,7 @@
 | 游戏会话、输入与帧驱动 | `crates/shell/` |
 | 桌面程序入口（`owarusekai` / `ruri` / `paradise`）与 WASM 浏览器后端 | `crates/owarusekai/`、`crates/ruri/`、`crates/paradise/`、`crates/platform-desktop/`、`crates/platform-web/` |
 | 只读诊断与性能基线、统一检查 runner、Android 构建脚本、字体生成 | `tools/` |
-| TYN 扫描界面、游戏库与 Majiro 识别器 | TYN 主仓库（当前尚无 Majiro 识别器，见 `docs/tyn-integration.md`；本仓只读对照，不拷入主 App 源码） |
+| TYN 扫描界面、游戏库与 Majiro 识别器 | TYN 主仓库（识别与启动已接入，见 `docs/tyn-integration.md`；本仓只读对照，不拷入主 App 源码） |
 
 - **许可与历史边界**：保留上游署名、作者版权、[NOTICE](NOTICE) 与 [AGPL-3.0 全文](LICENSE)（661 行，不得删改或换协议）。[第三方声明](docs/third-party.md)、[TYN 集成说明](docs/tyn-integration.md)与[对齐方案](docs/majiro-emulator-alignment-plan.md)各有适用范围，后续结论写入对应活跃专题；`docs/majiro-emulator-alignment-plan.md` 保留不动。
 - **改动隔离与平台兼容**：开工先核对工作区状态、任务基线与远端，保留已有改动；只改相关文件，新增平台依赖和锁文件变动须说明原因。Android 专用逻辑放在 `android/`、`crates/android/` 及条件编译路径，保持桌面与 WASM 行为。
@@ -44,7 +44,7 @@
 ## 4. 兼容性与验收原则
 
 - **证据口径**：Android 宿主为初次改造，当前仅有编译、Rust 单元测试与 JVM 契约测试层面的记录；**未在真机或模拟器实测前不得写“已验证在 Android 运行”或“已测”**。原 ReMajiro 的桌面（Windows 原生）与 WASM 浏览器端验证记录单独标注，不计入 Android 宿主实测。
-- **TYN 集成门槛**：主 App 尚未接入 Majiro 识别器（接入约定见 `docs/tyn-integration.md#tyn-扫描规则`）；接入完成前不得写成已通过 TYN 扫描识别。手动 `adb am start` 仅用于隔离请求问题，不计入 TYN 扫描拉起。
+- **TYN 集成门槛**：主 App 已接入 Majiro 识别器（接入约定见 `docs/tyn-integration.md#tyn-扫描规则`）；只有经 TYN 实际扫描启动过的作品和版本才能写成已通过。手动 `adb am start` 仅用于隔离请求问题，不计入 TYN 扫描拉起。
 - **证据要求**：设备走查时写明设备或模拟器、系统、ABI、语言与补丁、推进范围、证据与未测项。中文补丁为重点，有原版数据的同时回归。
 - **单项判定五词**：逐项对照统一使用 **`一致`** / **`平台例外`**（须说明原因与玩家影响）/ **`缺陷`**（须附复现步骤）/ **`未验证`**（须注明待测范围）/ **`不适用`**。
 - **四级支持等级**：沿用 [`README.md` 的四级定义](README.md#已验证与未验证作品)（**未验证** / **实验** / **部分** / **完整**），原项目声称与本宿主实测分开，不倒改历史记录，也不在缺乏新证据时越级抬高当前支持等级。
@@ -73,7 +73,7 @@
 | 仅文档 | 核实出处、相对链接、标题锚点、源码路径与命令参数，运行 `git diff --check` 与 `git diff --cached --check`；本仓库无样本排序脚本，人工核对 `README.md` 作品表，无需构建或设备 |
 | Rust、脚本、资源、存档 | `cargo test --workspace --locked -j 2` 与桌面构建（`cargo build --release --bin owarusekai --bin ruri --bin paradise --locked -j 2`），共享路径检查 WASM（`cargo build -p platform-web --target wasm32-unknown-unknown --locked -j 2`）；按需运行 `python3 tools/run_checks.py` |
 | Android、启动或设置 | 双 ABI 原生库与 APK（`tools/build-android.ps1 -Release` / `tools/build-android.sh --release`），契约相关跑三组 JVM 测试（`MajiroLaunchRequestTest`、`MajiroProfileTest`、`MajiroSaveDirTest`；`MajiroProfileTest` 在大小写敏感文件系统执行），检查新旧参数、错误输入、设置校验和后台重启 |
-| 运行效果、输入或识别 | 在真机或模拟器验证对应 APK，按集成说明走 TYN 扫描（待主 App 接入）与目标操作并留证，记录未测项；未实测不得写成已测 |
+| 运行效果、输入或识别 | 在真机或模拟器验证对应 APK，按集成说明走 TYN 扫描与目标操作并留证，记录未测项；未实测不得写成已测 |
 | 构建与发布配置 | 对照工作流、依赖、ABI、许可资产和版本，跑受影响构建，不能靠实际发布试错 |
 
 ### 提交与交付规则

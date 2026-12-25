@@ -13,7 +13,7 @@ Majiro 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 | 运行 Activity（`exported=false`） | `com.tyranor.next.majiro.MajiroActivity`（独立进程 `:game`，`sensorLandscape`，`launchMode=singleTask`，`meta-data` `android.app.lib_name=majiro`） |
 | Action | `com.tyranor.next.majiro.action.RUN` |
 | minSdk / ABI | 30 / `arm64-v8a`、`x86_64` |
-| 当前版本（versionCode / versionName） | `3` / `0.1.0`（见 [`android/app/build.gradle.kts`](../android/app/build.gradle.kts) 与 [`CHANGELOG.md`](../CHANGELOG.md)） |
+| 当前版本（versionCode / versionName） | `4` / `0.1.1`（见 [`android/app/build.gradle.kts`](../android/app/build.gradle.kts) 与 [`CHANGELOG.md`](../CHANGELOG.md)） |
 | 启动协议 `PROTOCOL_VERSION` | 1 |
 | Release | 标签 `v<版本>`，资产名固定 `Tyranor-Next-Majiro.apk` |
 
@@ -143,7 +143,7 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 
 ## TYN 扫描规则
 
-扫描、识别与引擎入口模块在 TYN 主仓库侧，本仓库只读对照；**当前主仓库尚无 Majiro 识别器，主 App 接入待实施**。接入约定：
+扫描、识别与引擎入口模块在 TYN 主仓库侧，本仓库只读对照；主 App 已接入 Majiro 识别与启动（主仓库文档《Majiro 宿主启动协议》）。已用 Tyranor Next 1.87 在 MuMu（Android 15，`x86_64`，手机与平板布局）以《120日元之春》实测扫描、启动与存读档；其他作品未经 TYN 实测。接入约定：
 
 - 建议主 App 按数据结构识别，不看目录名和程序名：根目录存在 Majiro ARC（头部魔数 `MajiroArcV1.000` / `MajiroArcV2.000` / `MajiroArcV3.000`）或 `start.mjo` 的目录识别为 Majiro，同一目录不重复入表。
 - 以 `ENGINE = "majiro"`、包名 `com.tyranor.next.majiro`、入口组件 `.MajiroLaunchActivity`、action `com.tyranor.next.majiro.action.RUN`、APK 资产名 `Tyranor-Next-Majiro.apk` 拉起本宿主；`GAME_NAME` 长度上限与其它标准字段语义和 Minori 宿主相同（超过 200 字符按空串处理）。
@@ -166,7 +166,7 @@ UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字�
 - 输入与对话框为最小实现：触摸按等比居中视口映射为指针（触点换到新位置时先等待脚本热区或指针轮询就绪后再发左键按下，保留快速轻点与滑块拖动；等待兜底同时要求时间与帧数，按下沿的 60 ms 有效期从脚本首次采样算起，低帧率下不丢点击）、返回键/菜单键映射为鼠标右键、硬件键盘透传。游戏确认框使用 Android 对话框，尚不支持文字输入。
 - `SETTINGS_JSON` 仅 `gameLanguage` 与三项音量生效；其余字段只校验不应用。
 - `arm64-v8a` 仅编译，未在真机实测；当前设备实测仅覆盖 Android 15 `x86_64`（MuMu 模拟器）上的《水仙十周年纪念版》五部作品（日文原版与风铃汉化组 ver1.0 现成汉化）、《双子座のパラドクス》（日文原版开头）与《120日元之春》（中文版，字符替换型汉化），原 ReMajiro 列出的三款旧作在 Android 宿主上仍为「未验证」。
-- 以下项尚未验证：PC 原版程序读取手机写出的存档、人工试听音频效果、`arm64-v8a` 真机运行、TYN 主 App 扫描与卡片拉起、`patch.toml` 补丁目录挂载、影片播放与完整通关。
+- 以下项尚未验证：PC 原版程序读取手机写出的存档、人工试听音频效果、`arm64-v8a` 真机运行、《120日元之春》以外作品的 TYN 扫描与卡片拉起、`patch.toml` 补丁目录挂载、影片播放与完整通关。
 - 原 ReMajiro 的验证记录仅限 Windows 原生桌面与 WASM 浏览器端。
 
 ## 手动调试启动

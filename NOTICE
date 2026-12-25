@@ -54,8 +54,8 @@ Rust 依赖（winit、wgpu、serde、encoding_rs、fontdue、cpal、symphonia、
 
 7. 状态声明
 ----------
-当前版本为 `0.1.0`（versionCode 3），属开发中状态，未正式发布、未正式签名。
-Android 宿主尚未在真机或模拟器上运行验证；桌面与 WASM 端的既有验证记录属于原 ReMajiro
+当前版本为 `0.1.1`（versionCode 4）。Android 宿主仅在 MuMu 模拟器（Android 15，x86_64）上
+实测过部分作品，arm64 真机未测；桌面与 WASM 端的既有验证记录属于原 ReMajiro
 项目，不构成对 Android 宿主或全部兼容性的承诺。
 
 8. 内置字体
