@@ -10,12 +10,15 @@ const PRIORITY_VOLUMES: [&str; 7] = [
 ];
 const MIN_CANVAS_DIM: u32 = 64;
 const MAX_CANVAS_DIM: u32 = 4096;
+/// 标识位于主程序数据节；封包程序把资源追加在末尾，只需扫描开头。
+const MAX_EXE_SCAN: u64 = 4 * 1024 * 1024;
 
 /// 解析作品档案：显式名优先；自动模式下将「行为代际」与「`.env` 画布分辨率」分开判定：
 /// 1. 显式档案名（`owarusekai` / `ruri` / `paradise` 及其别名）直接返回静态档案；
 /// 2. 已有存档魔数决定行为代际与存档布局，再叠加 `.env` 有效画布分辨率（保证二次启动一致）；
-/// 3. 无存档时保留 `1280x720` / `1024x576` 原有映射；
-/// 4. 其余有效 `.env` 分辨率（如 `800x600`）或缺失 `.env` 时，按 ARC 版本兜底规则
+/// 3. 无存档时读取顶层 `.exe` 内的存档版本标识（只作静态字符串扫描，不执行），规则同上；
+/// 4. 仍无依据时保留 `1280x720` / `1024x576` 原有映射；
+/// 5. 其余有效 `.env` 分辨率（如 `800x600`）或缺失 `.env` 时，按 ARC 版本兜底规则
 ///    （`EngineControls::from_archive_version`：ARC v3 → 105 / `RURI`，其余 → 103 / `OWARUSEKAI`）
 ///    与优先级卷名判定行为代际，并将 `.env` 有效分辨率作为逻辑画布尺寸。
 pub fn resolve_game_profile(
@@ -42,7 +45,7 @@ pub fn resolve_with_overlay(profile: &str, root: &Path, save_dir: &Path, overlay
         .or_else(|| detect_client_dimensions(root));
     let priority_volumes = overlay.is_some_and(|o| o.has_volumes()) || has_priority_volume(root);
 
-    if let Some(base) = profile_from_saves(save_dir) {
+    if let Some(base) = profile_from_saves(save_dir).or_else(|| profile_from_executables(root)) {
         let mut resolved = *base;
         if priority_volumes && resolved.arc_priority.is_none() {
             resolved = resolved.with_arc_priority(Some(&PRIORITY_VOLUMES));
@@ -50,7 +53,7 @@ pub fn resolve_with_overlay(profile: &str, root: &Path, save_dir: &Path, overlay
         if let Some((width, height)) = env_dims {
             if (width, height) != (resolved.internal_w, resolved.internal_h) {
                 eprintln!(
-                    "[PROFILE] applying .env canvas {}x{} onto save-selected profile {}",
+                    "[PROFILE] applying .env canvas {}x{} onto detected profile {}",
                     width, height, resolved.bin_name
                 );
                 resolved = resolved
@@ -145,19 +148,13 @@ fn profile_from_saves(save_dir: &Path) -> Option<&'static GameProfile> {
         let Some(layout) = SavLayout::detect(&magic) else {
             continue;
         };
-        let resolved = if layout == SavLayout::RURI {
-            &GameProfile::RURI
-        } else if layout == SavLayout::FD {
-            &GameProfile::PARADISE
-        } else {
-            if layout == SavLayout::V102 {
-                eprintln!(
-                    "[PROFILE] legacy save layout MajiroSavV1.102 in {name}; using {}",
-                    GameProfile::OWARUSEKAI.bin_name
-                );
-            }
-            &GameProfile::OWARUSEKAI
-        };
+        if layout == SavLayout::V102 {
+            eprintln!(
+                "[PROFILE] legacy save layout MajiroSavV1.102 in {name}; using {}",
+                GameProfile::OWARUSEKAI.bin_name
+            );
+        }
+        let resolved = profile_for_layout(&layout);
         eprintln!(
             "[PROFILE] save {name} magic {} -> {}",
             std::str::from_utf8(&layout.magic[..]).unwrap_or("?"),
@@ -166,6 +163,57 @@ fn profile_from_saves(save_dir: &Path) -> Option<&'static GameProfile> {
         return Some(resolved);
     }
     None
+}
+
+fn profile_for_layout(layout: &SavLayout) -> &'static GameProfile {
+    if *layout == SavLayout::RURI {
+        &GameProfile::RURI
+    } else if *layout == SavLayout::FD {
+        &GameProfile::PARADISE
+    } else {
+        &GameProfile::OWARUSEKAI
+    }
+}
+
+/// 从顶层 `.exe` 的 `MajiroSavV1.10x` 标识推断存档代际。原版主程序写死了自己读写的版本，
+/// 比按 ARC 版本猜测可靠。各文件（或同一文件内）标识互相矛盾时视为无依据。
+fn profile_from_executables(root: &Path) -> Option<&'static GameProfile> {
+    let mut found: Option<(String, SavLayout)> = None;
+    for (name, path) in top_level_files(root) {
+        if !name.to_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut data = Vec::new();
+        if file.take(MAX_EXE_SCAN).read_to_end(&mut data).is_err() || !data.starts_with(b"MZ") {
+            continue;
+        }
+        for layout in SavLayout::ALL {
+            let mut needle = layout.magic.to_vec();
+            needle.push(0);
+            if !data.windows(needle.len()).any(|window| window == needle) {
+                continue;
+            }
+            match &found {
+                Some((_, previous)) if *previous != layout => {
+                    eprintln!("[PROFILE] conflicting save layout markers in executables; ignored");
+                    return None;
+                }
+                Some(_) => {}
+                None => found = Some((name.clone(), layout)),
+            }
+        }
+    }
+    let (name, layout) = found?;
+    let resolved = profile_for_layout(&layout);
+    eprintln!(
+        "[PROFILE] executable {name} declares {} -> {}",
+        std::str::from_utf8(&layout.magic[..]).unwrap_or("?"),
+        resolved.bin_name
+    );
+    Some(resolved)
 }
 
 fn profile_from_dimensions(
@@ -852,6 +900,51 @@ mod tests {
         let resolved_update =
             resolve_game_profile("auto", root_update.path(), root_update.path());
         assert_eq!((resolved_update.internal_w, resolved_update.internal_h), (800, 600));
+    }
+
+    fn exe_fixture(markers: &[&SavLayout]) -> Vec<u8> {
+        let mut bytes = b"MZ".to_vec();
+        for layout in markers {
+            bytes.resize(bytes.len() + 64, 0);
+            bytes.extend_from_slice(&layout.magic[..]);
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn executable_save_marker_selects_generation_without_saves() {
+        let root = TempDir::new("exe-marker");
+        let save_dir = TempDir::new("exe-marker-save");
+        fs::write(
+            root.path().join("fastdata.arc"),
+            arc_v3_fixture(&[(b"game.env", b"CLIENT_WIDTH 800\nCLIENT_HEIGHT 600\n")]),
+        )
+        .unwrap();
+        let resolve = || resolve_game_profile("auto", root.path(), save_dir.path());
+        // 无主程序或主程序没有标识：沿用 ARC v3 兜底。
+        assert_eq!(resolve().save_generation(), 105);
+        fs::write(root.path().join("uninst.exe"), exe_fixture(&[])).unwrap();
+        assert_eq!(resolve().save_generation(), 105);
+        // 主程序声明 1.104，画布仍取自 .env。
+        fs::write(root.path().join("Game.EXE"), exe_fixture(&[&SavLayout::FD])).unwrap();
+        let resolved = resolve();
+        assert_eq!(resolved.sav, SavLayout::FD);
+        assert_eq!(resolved.save_generation(), 104);
+        assert_eq!((resolved.internal_w, resolved.internal_h), (800, 600));
+        assert!(resolved.gameplay_flags.is_none());
+        // 标识互相矛盾：忽略。
+        fs::write(root.path().join("other.exe"), exe_fixture(&[&SavLayout::OWARUSEKAI])).unwrap();
+        assert_eq!(resolve().save_generation(), 105);
+        fs::remove_file(root.path().join("other.exe")).unwrap();
+        // 非 PE 文件不算依据。
+        let mut fake = exe_fixture(&[&SavLayout::OWARUSEKAI]);
+        fake[0] = 0;
+        fs::write(root.path().join("fake.exe"), fake).unwrap();
+        assert_eq!(resolve().save_generation(), 104);
+        // 已有存档优先，旧存档不换代。
+        fs::write(save_dir.path().join("majiro_000.sav"), save_magic(&SavLayout::RURI)).unwrap();
+        assert_eq!(resolve().save_generation(), 105);
     }
 
     #[test]

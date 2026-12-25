@@ -394,6 +394,28 @@ fn is_valid_halfwidth_katakana_word(sjis: &str) -> bool {
     has_mark
 }
 
+/// 按 GBK 双字节切分，统计 GB2312 区与首字节 0x81..=0xA0 扩展区（GBK/3）的字符数。
+fn count_gb2312_and_ext_pairs(bytes: &[u8]) -> (usize, usize) {
+    let (mut gb2312, mut ext) = (0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let Some(&next) = bytes.get(i + 1) else {
+            break;
+        };
+        if bytes[i] <= 0xA0 {
+            ext += 1;
+        } else if (0xA1..=0xF7).contains(&bytes[i]) && next >= 0xA1 {
+            gb2312 += 1;
+        }
+        i += 2;
+    }
+    (gb2312, ext)
+}
+
 fn count_gb2312_level1_pairs(bytes: &[u8]) -> (usize, usize) {
     let mut level1 = 0usize;
     let mut ext_cjk = 0usize;
@@ -434,6 +456,12 @@ pub(crate) fn classify_non_utf8(bytes: &[u8]) -> TextEncodingGuess {
         (None, None) => TextEncodingGuess::SjisWeak,
         (Some(gbk_str), Some(sjis_str)) => {
             if is_valid_halfwidth_katakana_word(&sjis_str) {
+                return TextEncodingGuess::SjisStrong;
+            }
+            // 简体中文几乎都落在 GB2312 区；CP932 汉字的首字节 0x81..=0x9F 按 GBK 解释时
+            // 只会得到扩展区僻字。连续汉字、几乎没有假名的 CP932 文本据此判定。
+            let (gb2312, ext) = count_gb2312_and_ext_pairs(bytes);
+            if ext >= 3 && ext > gb2312 * 3 {
                 return TextEncodingGuess::SjisStrong;
             }
             let mut sjis_score: i32 = 0;
@@ -640,7 +668,6 @@ fn ser_values_need_gbk(values: &[SerValue]) -> bool {
 }
 
 pub(crate) fn prepare_sav_for_disk(save: &mut SavFile, use_gbk: bool) -> SaveTextSidecar {
-    let mut sidecar = SaveTextSidecar::default();
     let history_records_parsed = parse_history_records_from_end(&save.header.text_state_blob);
     let effective_gbk = use_gbk
         || compute_save_gbk_bias(save) == Some(true)
@@ -651,6 +678,13 @@ pub(crate) fn prepare_sav_for_disk(save: &mut SavFile, use_gbk: bool) -> SaveTex
         || ser_values_need_gbk(&save.globals)
         || ser_values_need_gbk(&save.thread_globals)
         || ser_values_need_gbk(&save.locals);
+    prepare_sav_for_disk_as(save, effective_gbk)
+}
+
+/// 按已确定的编码写盘，不再根据存档内容推断。
+pub(crate) fn prepare_sav_for_disk_as(save: &mut SavFile, effective_gbk: bool) -> SaveTextSidecar {
+    let mut sidecar = SaveTextSidecar::default();
+    let history_records_parsed = parse_history_records_from_end(&save.header.text_state_blob);
 
     let (encoded_desc, orig_desc) =
         encode_pc_description_slice(&save.header.description, effective_gbk);

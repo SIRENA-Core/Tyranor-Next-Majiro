@@ -66,9 +66,9 @@ impl EngineHost {
         );
     }
     pub(super) fn show_message_ok_impl(&mut self, message: &[u8]) {
-        crate::platform_services::message_ok(
-            &super::text_files::sjis_to_string(message),
-        );
+        let text = super::text_files::sjis_to_string(message);
+        let text = self.text_renderer.restore_chars(&text).unwrap_or(text);
+        crate::platform_services::message_ok(&text);
     }
     pub(super) fn message_dialog_impl(
         &mut self,
@@ -78,11 +78,12 @@ impl EngineHost {
         default_input: Option<&[u8]>,
     ) -> vm::host::DialogResponse {
         let display = |bytes: &[u8]| {
-            if self.vfs.overlay.is_some() {
+            let text = if self.vfs.overlay.is_some() {
                 vm::strings::display_text(vm::strings::cstr(bytes))
             } else {
                 super::text_files::sjis_to_string(bytes)
-            }
+            };
+            self.text_renderer.restore_chars(&text).unwrap_or(text)
         };
         let title_text = display(title);
         let title_text = if title_text.is_empty() && flags & 0x0001_0000 == 0 {
@@ -138,7 +139,7 @@ impl EngineHost {
         save: &formats::save::SavFile,
     ) -> bool {
         let mut save = save.clone();
-        let sidecar = save_encoding::prepare_sav_for_disk(&mut save, self.is_localized_zh());
+        let sidecar = self.prepare_sav_text(&mut save);
         save.thumbnail = self.save_thumbnail.clone();
         if let Some(thumbnail) = &save.thumbnail {
             save.header.thumb_w = thumbnail.width;
@@ -184,11 +185,7 @@ impl EngineHost {
         let sidecar = save_encoding::load_sidecar(self.sidecar_dir.as_deref(), &bytes);
         match formats::save::read_sav_with_layout(&bytes, &self.sav_layout) {
             Ok(mut save) => {
-                save_encoding::restore_sav_from_disk(
-                    &mut save,
-                    sidecar.as_ref(),
-                    self.is_localized_zh(),
-                );
+                self.restore_sav_text(&mut save, sidecar.as_ref());
                 self.save_description = save
                     .header
                     .description

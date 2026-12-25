@@ -385,6 +385,8 @@ pub struct EngineHost {
     cursor_visibility_dirty: bool,
     key_live_held: [bool; 256],
     key_live_pressed_ms: [i32; 256],
+    /// 按下沿送入后尚未经过任何一次快照采样。
+    key_live_unsampled: [bool; 256],
     key_snapshot_held: [bool; 256],
     key_snapshot_pressed_ms: [i32; 256],
     input_snapshot_generation: u64,
@@ -621,6 +623,7 @@ impl EngineHost {
             cursor_visibility_dirty: false,
             key_live_held: [false; 256],
             key_live_pressed_ms: [0; 256],
+            key_live_unsampled: [false; 256],
             key_snapshot_held: [false; 256],
             key_snapshot_pressed_ms: [0; 256],
             input_snapshot_generation: 0,
@@ -680,6 +683,9 @@ impl EngineHost {
     }
     pub fn set_save_dir(&mut self, path: impl Into<PathBuf>) {
         self.set_save_store(Arc::new(FsStore::new(path.into())));
+    }
+    pub fn set_char_restore(&mut self, restore: crate::char_restore::CharRestore) {
+        self.text_renderer.set_char_restore(restore);
     }
     pub fn set_sidecar_dir(&mut self, path: impl Into<PathBuf>) {
         self.sidecar_dir = Some(path.into());

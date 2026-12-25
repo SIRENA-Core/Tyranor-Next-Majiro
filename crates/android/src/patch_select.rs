@@ -1,4 +1,5 @@
 use crate::launch_settings::GameLanguage;
+use engine::char_restore::CharRestore;
 use engine::PatchBundle;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub enum Source<T> {
     Original,
     Patch(PatchBundle),
     Installed(T),
+    /// 字符替换型汉化：脚本本身就是替换后的文字，由对照表在绘字时还原。
+    CharTable(CharRestore),
 }
 
 pub fn select(
@@ -65,8 +68,10 @@ fn choose<T>(
     language: GameLanguage,
     installed: impl FnOnce() -> Option<T>,
 ) -> Result<Source<T>, String> {
+    let char_table = || CharRestore::detect(root).map(Source::CharTable);
     if language == GameLanguage::Ja {
-        return Ok(Source::Original);
+        // 对照表是读懂这份脚本的唯一依据，不是可以关掉的译文补丁；不还原只会得到乱字。
+        return Ok(char_table().unwrap_or(Source::Original));
     }
     if let Some(dir) = find_patch_dir(root) {
         match PatchBundle::load(&dir) {
@@ -76,6 +81,9 @@ fn choose<T>(
     }
     if let Some(overlay) = installed() {
         return Ok(Source::Installed(overlay));
+    }
+    if let Some(source) = char_table() {
+        return Ok(source);
     }
     if language == GameLanguage::ZhCn {
         return Err(
@@ -152,6 +160,29 @@ mod tests {
             ));
         }
         assert!(matches!(select(path, Ja), Ok(Source::Original)));
+    }
+
+    #[test]
+    fn char_table_applies_to_every_language_after_real_patches() {
+        use engine::char_restore::CharRestore;
+        use formats::char_table::fixture;
+        use GameLanguage::*;
+        let root = TempDir::new("char-table");
+        let path = root.path();
+        fs::write(path.join("game.exe"), fixture::exe("patch.dll")).unwrap();
+        fs::write(path.join("patch.dll"), fixture::dll(&fixture::pairs())).unwrap();
+        assert!(CharRestore::detect(path).is_some());
+        for language in [Ja, Auto, ZhCn] {
+            assert!(matches!(select(path, language), Ok(Source::CharTable(_))));
+        }
+        write_patch(&path.join("patch"), "format = 1\nid = \"zh\"\n");
+        assert!(matches!(select(path, Auto), Ok(Source::Patch(_))));
+        // DLL 损坏时回到原有行为。
+        fs::remove_dir_all(path.join("patch")).unwrap();
+        fs::write(path.join("patch.dll"), b"MZ").unwrap();
+        assert!(matches!(select(path, Auto), Ok(Source::Original)));
+        assert!(matches!(select(path, Ja), Ok(Source::Original)));
+        assert!(select(path, ZhCn).is_err());
     }
 
     #[test]
