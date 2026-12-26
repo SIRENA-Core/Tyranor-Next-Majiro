@@ -208,6 +208,7 @@ impl EngineHost {
             }
         }
         self.pending_quads.clear();
+        self.clear_dialogue();
         self.presented_scene = None;
         self.scene_dirty_freeze = 0;
         self.save_system_ready = false;

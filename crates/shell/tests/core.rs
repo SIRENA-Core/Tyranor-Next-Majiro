@@ -55,3 +55,51 @@ fn real_core() {
     );
     assert!(count > 1);
 }
+
+#[test]
+#[ignore = "MAJIRO_ROOT and MAJIRO_FONT with an interactive story"]
+fn dialogue_redraw_does_not_change_native_scene() {
+    use vm::host::Input;
+    let root = PathBuf::from(std::env::var_os("MAJIRO_ROOT").unwrap());
+    let font = PathBuf::from(std::env::var_os("MAJIRO_FONT").unwrap());
+    let profile = shell::profile::resolve_game_profile("auto", &root, &root.join("savedata"));
+    let mut vfs = Vfs::new(&root, &root);
+    if let Some(priority) = profile.arc_priority {
+        vfs = vfs.with_arc_priority(priority);
+    }
+    let mut host = EngineHost::with_profile(vfs, Some(&font), None, &profile)
+        .unwrap()
+        .with_dialogue_capture();
+    host.set_save_store(Arc::new(MemoryStore::new()));
+    let mut core = CoreSession::bootstrap(host, &profile, 1_000_000).unwrap();
+    let mut last = 0;
+    let mut pages = 0;
+    for tick in 0..360 {
+        match tick % 30 {
+            28 => core.on_input(Input::PointerMove { x: 260, y: 515 }),
+            29 => core.on_input(Input::Click { x: 260, y: 515 }),
+            _ => {}
+        }
+        core.advance(Duration::from_millis(tick * 33)).unwrap();
+        let Some(line) = core.dialogue().cloned() else {
+            continue;
+        };
+        if line.sequence == last {
+            continue;
+        }
+        assert!(line.sequence > last && !line.text.trim().is_empty());
+        last = line.sequence;
+        let before = core.presented_pixels().unwrap();
+        let (_, translated) = core.dialogue_frame(Some("Local test"), true).unwrap();
+        assert!(translated.unwrap() != before);
+        assert!(core.dialogue() == Some(&line));
+        assert!(core.presented_pixels().unwrap() == before);
+        assert!(core.dialogue_frame(None, true).unwrap().1.unwrap() == before);
+        pages += 1;
+        if pages >= 3 {
+            break;
+        }
+    }
+    eprintln!("dialogue pages {pages}");
+    assert!(pages >= 2);
+}

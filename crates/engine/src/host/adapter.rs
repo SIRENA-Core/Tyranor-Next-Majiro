@@ -534,6 +534,9 @@ impl Host for EngineHost {
         dst_x: i32,
         dst_y: i32,
     ) {
+        if self.capture.is_some() {
+            self.capture_copy(src_page, [src_x, src_y, w, h], dst_page, [dst_x, dst_y]);
+        }
         let before = self.page_revision(dst_page);
         let source_is_presented_scene = self.reads_synthesized_frontbuffer(src_page);
         let source_has_alpha = self.page_has_alpha_semantics(src_page);
@@ -578,6 +581,9 @@ impl Host for EngineHost {
         dst_y: i32,
         alpha: i32,
     ) {
+        if self.capture.is_some() {
+            self.capture_copy(src_page, [src_x, src_y, w, h], dst_page, [dst_x, dst_y]);
+        }
         let before = self.page_revision(dst_page);
         let source_is_presented_scene = self.reads_synthesized_frontbuffer(src_page);
         let source_has_alpha = self.page_has_alpha_semantics(src_page);
@@ -1852,6 +1858,12 @@ impl Host for EngineHost {
     ) -> Option<HotspotEvent> {
         self.hotspot_process_impl(context_id, frame_depth)
     }
+    fn text_speaker(&mut self, name: &[u8]) {
+        if let Some(capture) = &mut self.capture {
+            capture.speaker = Some(std::str::from_utf8(name)
+                .map(str::to_owned).unwrap_or_else(|_| sjis_to_string(name)));
+        }
+    }
     fn text_line(&mut self, site: &vm::TextSite, bytes: &[u8]) {
         self.text_line_impl(site, bytes)
     }
@@ -1931,6 +1943,7 @@ impl Host for EngineHost {
         self.deliver_input_impl(input)
     }
     fn script_reset(&mut self, context_id: u32, frame_depth: usize) {
+        self.clear_dialogue();
         self.script_reset_impl(context_id, frame_depth)
     }
     fn file_exists(&mut self, name: &[u8]) -> bool {

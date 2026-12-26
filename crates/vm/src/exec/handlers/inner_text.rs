@@ -376,6 +376,7 @@ impl crate::exec::Vm {
                     if let Some((name, remainder)) = crate::exec::split_name_popup(
                         &self.text.pending_render_line,
                     ) {
+                        host.text_speaker(&name);
                         self.text.pending_render_line = remainder;
                         let name_value = if self.use_localized_first_line(host) {
                             crate::exec::popup_name_value(host, &name)

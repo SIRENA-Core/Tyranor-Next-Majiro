@@ -1482,6 +1482,7 @@ impl Vm {
                 if let Some((name, remainder)) = split_name_popup(
                     &self.text.pending_render_line,
                 ) {
+                    host.text_speaker(&name);
                     self.text.pending_render_line = remainder;
                     self.frames.last_mut().expect("frame exists").cursor.ip = start_ip;
                     let name_value = if self.use_localized_first_line(host) {

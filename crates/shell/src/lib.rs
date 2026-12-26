@@ -144,6 +144,14 @@ impl CoreSession {
             loop_diag: LoopDiagnostics::new(),
         })
     }
+    pub fn dialogue(&self) -> Option<&engine::host::Dialogue> {
+        self.host.dialogue()
+    }
+    /// Refresh only the last presentation. Does not schedule the VM.
+    pub fn dialogue_frame(&mut self, text: Option<&str>, rgba: bool)
+        -> Option<(RenderFrame, Option<std::sync::Arc<Vec<u8>>>)> {
+        self.host.dialogue_frame(text, rgba)
+    }
     pub fn presented_pixels(&self) -> Option<std::sync::Arc<Vec<u8>>> {
         self.host.presented_pixels()
     }

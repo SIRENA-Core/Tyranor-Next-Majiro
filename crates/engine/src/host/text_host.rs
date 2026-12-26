@@ -1,6 +1,9 @@
 use super::*;
 impl EngineHost {
     pub(super) fn text_line_impl(&mut self, site: &vm::TextSite, bytes: &[u8]) {
+        if let Some(capture) = &mut self.capture {
+            capture.begin(site);
+        }
         let unicode_origin = crate::text::unicode_override_text(bytes);
         self.last_line_transcoded = unicode_origin.is_some();
         let localized = match unicode_origin {
@@ -80,6 +83,9 @@ impl EngineHost {
             "[HOST] TEXT_CONTROL_BEGIN kind={:?} state={:?}", control.kind, self
             .text_renderer.trace_state()
         );
+        if matches!(control.kind, vm::text::ControlCodeKind::PageClear) {
+            self.clear_dialogue();
+        }
         self.text_renderer.consume_control(control);
         vm::text_trace!(
             "[HOST] TEXT_CONTROL_END kind={:?} state={:?}", control.kind, self
@@ -94,6 +100,7 @@ impl EngineHost {
         layout_a: i32,
         layout_b: i32,
     ) {
+        self.clear_dialogue();
         self.text_renderer.configure(page, base_x, base_y, layout_a, layout_b);
         eprintln!(
             "[TEXT] configure page={} origin=({},{}) layout=({},{})", page, base_x,

@@ -258,6 +258,7 @@ impl EngineHost {
             self.ensure_page_presentation(base);
         }
         if let Some(page) = self.pages.remove(&base) {
+            self.forget_dialogue_page(base);
             if page_is_queued_source {
                 self.released_page_snapshots.insert(base, page);
             }

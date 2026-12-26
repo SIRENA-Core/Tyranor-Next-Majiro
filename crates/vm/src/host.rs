@@ -1479,6 +1479,8 @@ pub trait Host {
     fn sys_skip_logic(&mut self, flag: u16) {
         eprintln!("[SYS] skip_logic flag=0x{:04X}", flag);
     }
+    /// Notification only. The game still handles its native name popup.
+    fn text_speaker(&mut self, _name: &[u8]) {}
     fn text_line(&mut self, _site: &TextSite, bytes: &[u8]) {
         use crate::text::{format_control, tokenize, TextToken};
         let tokens = tokenize(bytes);

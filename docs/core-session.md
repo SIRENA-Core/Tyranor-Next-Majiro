@@ -23,3 +23,11 @@ MAJIRO_FONT="$PWD/android/app/src/main/assets/fonts/NotoSansJP-Regular.ttf" \
 ```
 
 真实游戏检查覆盖由正常入口启动、输入和无窗口帧交付。跨后端像素比对由嵌入方执行。分发时保留 [LICENSE](../LICENSE) 与 [NOTICE](../NOTICE)。
+
+## 可选对白捕获
+
+在 bootstrap 前调用 `EngineHost::with_dialogue_capture()`。默认关闭，现有窗口宿主无需改动。每次推进后读取 `CoreSession::dialogue()`，以会话内的 sequence 区分重复台词。返回当前可见的控制台正文、脚本名和可选姓名弹窗信息。打字动画不会为每条复制带生成新序号。菜单、图片文字和任意 FontOut 绘制不在此范围内。
+
+回注时先由宿主校验会话和序号，在会话线程调用 `dialogue_frame(Some(text), rgba)`。该方法对最近一次呈现的逻辑页面副本排版纯文本，可选返回合成像素。它不调度 VM，不改变历史、游标、原始画面或脚本控制码。后续帧由宿主按当前序号决定是否继续显示译文，传 None 恢复原画面。支持直接绘制及等尺寸单次中转的对白页，译文受原框和字体限制。模拟器窗口、高清显示层及脚本自绘选择项沿用游戏原始内容。
+
+本地样本可用上面的环境变量运行 `cargo test --locked -p shell --no-default-features -j 2 --test core dialogue_redraw -- --ignored`，该测试使用 800×600 样本的开始按钮坐标。

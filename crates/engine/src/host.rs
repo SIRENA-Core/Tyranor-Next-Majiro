@@ -268,6 +268,7 @@ pub(crate) struct Page {
     alpha_masked: bool,
     draw_mode: u32,
 }
+#[derive(Clone)]
 struct PresentedScene {
     display_page: Option<u32>,
     pages: HashMap<u32, Page>,
@@ -354,6 +355,7 @@ pub struct EngineHost {
     pending_page_ops: Vec<PageOp>,
     page_op_destinations: HashSet<u32>,
     frame_marks: Vec<FrameMark>,
+    capture: Option<dialogue::Capture>,
     active_text_presentation: Option<ActiveTextPresentation>,
     published_pages: HashSet<u32>,
     released_pages: Vec<u32>,
@@ -593,6 +595,7 @@ impl EngineHost {
             pending_page_ops: Vec::new(),
             page_op_destinations: HashSet::new(),
             frame_marks: Vec::new(),
+            capture: None,
             active_text_presentation: None,
             published_pages: HashSet::new(),
             released_pages: Vec::new(),
@@ -1258,6 +1261,9 @@ impl EngineHost {
                 .pages
                 .get(&base_page_handle(target))
                 .is_some_and(|page| page.alpha_masked);
+        if self.capture.is_some() {
+            self.capture_pending_dialogue(target);
+        }
         let trace_before = self.text_renderer.trace_state();
         let (changed, action, presentation, console_rect) = if let Some(page) = self
             .pages
@@ -1359,6 +1365,11 @@ impl EngineHost {
             target, changed, self.text_renderer.cursor(), self.text_renderer
             .last_ink_bounds(), console_rect
         );
+        if action == TextRenderAction::PageOverflow {
+            if let Some(capture) = &mut self.capture {
+                capture.overflow();
+            }
+        }
         (changed || action != TextRenderAction::Complete)
             .then(|| {
                 let mut rect = console_rect.unwrap_or([0, 0, 0, 0]);
@@ -2487,6 +2498,8 @@ mod save_host;
 mod sprites;
 use sprites::compose_presented_scene_snapshot;
 mod text_host;
+mod dialogue;
+pub use dialogue::Dialogue;
 mod text_files;
 use text_files::{
     image_name_stem, parse_line_token, parse_raw_line, read_next_line, resource_candidates,

@@ -172,7 +172,7 @@ struct PendingGlyph {
     script: FontScript,
 }
 #[derive(Clone)]
-struct DialogSnapshot {
+pub(crate) struct DialogSnapshot {
     target_page: u32,
     base_x: i32,
     base_y: i32,
@@ -181,6 +181,11 @@ struct DialogSnapshot {
     x: i32,
     y: i32,
     style: FontStyle,
+}
+impl DialogSnapshot {
+    pub(crate) fn follows(&self, previous: &Self) -> bool {
+        (self.y, self.x) > (previous.y, previous.x)
+    }
 }
 struct DialogueState {
     target_page: u32,
@@ -634,6 +639,33 @@ impl TextRenderer {
     pub fn last_ink_bounds(&self) -> Option<(i32, i32, i32, i32)> {
         self.dialogue.last_ink_bounds
     }
+    pub(crate) fn pending_dialogue(&self) -> Option<(String, DialogSnapshot, [i32; 4])> {
+        let d = &self.dialogue;
+        let first = d.pending.first().filter(|g| g.page_index == 0)?;
+        let text = d.pending.iter().take_while(|g| g.page_index == 0).map(|g| g.ch).collect();
+        let mut layout = d.snapshot();
+        layout.x = first.x;
+        layout.y = first.y;
+        Some((text, layout, [d.base_x, d.base_y, d.box_width, d.box_height]))
+    }
+
+    /// Render plain Unicode against a temporary console. No VM tokens or controls.
+    pub(crate) fn paint_translation(&mut self, layout: &DialogSnapshot, offset: [i32; 2],
+        text: &str, width: u32, height: u32, pixels: &mut [u8]) {
+        let original = std::mem::take(&mut self.dialogue);
+        let d = &mut self.dialogue;
+        d.restore(layout.clone());
+        d.base_x = d.base_x.saturating_add(offset[0]);
+        d.base_y = d.base_y.saturating_add(offset[1]);
+        d.x = d.x.saturating_add(offset[0]);
+        d.y = d.y.saturating_add(offset[1]);
+        self.push_text_with_script(text, FontScript::SimplifiedChinese);
+        let glyphs = std::mem::take(&mut self.dialogue.pending);
+        let end = glyphs.partition_point(|g| g.page_index == 0);
+        self.render_glyphs(&glyphs[..end], width, height, pixels);
+        self.dialogue = original;
+    }
+
     pub fn trace_state(&self) -> TextTraceState {
         (
             self.dialogue.clear_before_render,
