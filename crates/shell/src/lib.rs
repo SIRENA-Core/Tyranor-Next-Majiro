@@ -1,5 +1,10 @@
 use engine::profile::GameProfile;
-use engine::{EngineBoot, EngineHost, Renderer, RuntimeCpuTimings};
+use engine::{EngineBoot, EngineHost, RenderFrame, RuntimeCpuTimings};
+pub mod profile;
+#[cfg(feature = "renderer")]
+mod window;
+#[cfg(feature = "renderer")]
+pub use window::GameSession;
 use formats::crypto::crc32;
 use vm::host::Host;
 use vm::{SchedSignal, Vm};
@@ -70,10 +75,9 @@ pub struct FrameOutcome {
     pub cursor_visible: Option<bool>,
     pub fullscreen: Option<bool>,
 }
-pub struct GameSession {
+pub struct CoreSession {
     vm: Box<Vm>,
     host: Box<EngineHost>,
-    renderer: Box<Renderer>,
     profile: GameProfile,
     step_budget: usize,
     boot_phase: BootPhase,
@@ -84,13 +88,15 @@ pub struct GameSession {
     system_persist: SystemPersistGate,
     loop_diag: LoopDiagnostics,
 }
-impl GameSession {
+impl CoreSession {
     pub fn bootstrap(
         mut host: EngineHost,
-        renderer: Renderer,
         profile: &GameProfile,
         step_budget: usize,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        if step_budget == 0 {
+            return Err("step budget must be positive".into());
+        }
         let mut vm = Vm::new();
         vm.set_controls(vm_controls_from_profile(&profile.controls));
         EngineBoot::init(&mut vm, Some(host.save_store().as_ref()));
@@ -100,19 +106,13 @@ impl GameSession {
         for preload in profile.preload_scripts {
             let loaded = host
                 .load_script(preload)
-                .unwrap_or_else(|| {
-                    panic!("could not load {preload}.mjo from loose files or ARC")
-                });
+                .ok_or_else(|| format!("missing preload {preload}.mjo"))?;
             let idx = vm.load_resolved_script(loaded);
             eprintln!("[BOOT] preloaded {} → script_idx={}", preload, idx);
         }
         let start = host
             .load_script(profile.entry_script)
-            .unwrap_or_else(|| {
-                panic!(
-                    "could not load {}.mjo from loose files or ARC", profile.entry_script
-                )
-            });
+            .ok_or_else(|| format!("missing entry {}.mjo", profile.entry_script))?;
         let init_hash = crc32(profile.entry_label.as_bytes());
         let init_offset = start
             .entries
@@ -127,13 +127,12 @@ impl GameSession {
             .entry_label, init_offset
         );
         vm.push_frame(start_idx, init_offset, profile.entry_label)
-            .expect("push start frame");
+            .map_err(|e| e.to_string())?;
         vm.set_schedule_wall_slice(Some(std::time::Duration::from_millis(8)));
         eprintln!("[BOOT] start.mjo main entry at offset 0x{:X}", start_main_offset);
-        Self {
+        Ok(Self {
             vm: Box::new(vm),
             host: Box::new(host),
-            renderer: Box::new(renderer),
             profile: *profile,
             step_budget,
             boot_phase: BootPhase::Init,
@@ -143,7 +142,10 @@ impl GameSession {
             post_load_refresh_pending: false,
             system_persist: SystemPersistGate::armed_now(),
             loop_diag: LoopDiagnostics::new(),
-        }
+        })
+    }
+    pub fn presented_pixels(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.host.presented_pixels()
     }
     pub fn on_input(&mut self, input: vm::host::Input) {
         self.vm.resume_with_input(input, self.host.as_mut());
@@ -157,7 +159,15 @@ impl GameSession {
     pub fn pointer_poll_generation(&self) -> u64 {
         self.host.pointer_poll_generation()
     }
-    pub fn on_frame(&mut self) -> FrameOutcome {
+    /// 不创建窗口或设备。外部时钟模式仅使用指令预算，避免机器负载改变调度边界。
+    pub fn advance(&mut self, elapsed: std::time::Duration) -> Result<(FrameOutcome, Option<RenderFrame>), String> {
+        self.host.set_active_time(elapsed);
+        self.vm.set_schedule_wall_slice(None);
+        let mut frame = None;
+        let outcome = self.drive(|value, _| frame = Some(value), true)?;
+        Ok((outcome, frame))
+    }
+    fn drive(&mut self, mut submit: impl FnMut(RenderFrame, RuntimeCpuTimings), strict: bool) -> Result<FrameOutcome, String> {
         let budget = self.step_budget;
         let phase = self.boot_phase;
         let start_idx = self.start_script_idx;
@@ -249,6 +259,7 @@ impl GameSession {
                         next_flow = Flow::Poll;
                     }
                     Err(error) => {
+                        if strict { return Err(error.to_string()); }
                         eprintln!("[SAVE] restore failed: {}", error);
                         next_flow = Flow::Wait;
                     }
@@ -261,14 +272,14 @@ impl GameSession {
                 if !persisted {
                     eprintln!("[SAVE] failed to persist system state on scripted exit");
                 }
-                return FrameOutcome {
+                return Ok(FrameOutcome {
                     present_submitted: false,
                     exit: true,
                     flow: Flow::Wait,
                     cursor_warp: None,
                     cursor_visible: None,
                     fullscreen: None,
-                };
+                });
             }
             Ok(SchedSignal::BudgetExhausted) => {
                 self.loop_diag.signals[2] = self.loop_diag.signals[2].wrapping_add(1);
@@ -307,6 +318,7 @@ impl GameSession {
                             );
                         }
                         Err(e) => {
+                            if strict { return Err(e.to_string()); }
                             eprintln!(
                                 "[BOOT] main push / HOT_RESET bridge failed: {}", e
                             )
@@ -338,6 +350,7 @@ impl GameSession {
                             next_flow = Flow::Poll;
                         }
                         Err(e) => {
+                            if strict { return Err(e.to_string()); }
                             eprintln!("[BOOT] outer scene-cycle reset failed: {}", e);
                             next_flow = Flow::Wait;
                         }
@@ -361,6 +374,7 @@ impl GameSession {
                                 "[BOOT] main entry pushed at offset 0x{:X}", main_off
                             );
                         }
+                        Err(e) if strict => return Err(e.to_string()),
                         Err(e) => eprintln!("[BOOT] failed to push main entry: {}", e),
                     }
                     next_flow = Flow::Poll;
@@ -384,6 +398,7 @@ impl GameSession {
                             next_flow = Flow::Poll;
                         }
                         Err(e) => {
+                            if strict { return Err(e.to_string()); }
                             eprintln!("[BOOT] outer scene-cycle reset failed: {}", e);
                             next_flow = Flow::Wait;
                         }
@@ -393,6 +408,7 @@ impl GameSession {
                 }
             }
             Err(e) => {
+                if strict { return Err(e.to_string()); }
                 eprintln!("[VM] error: {}", e);
                 publish_frame = false;
             }
@@ -493,8 +509,7 @@ impl GameSession {
                 }
                 self.loop_diag.submits = self.loop_diag.submits.wrapping_add(1);
                 let submit_started = engine::Instant::now();
-                self.renderer.record_runtime_cpu(runtime_cpu);
-                self.renderer.submit_frame(frame);
+                submit(frame, runtime_cpu);
                 if post_load_refresh_due {
                     self.post_load_refresh_pending = false;
                     eprintln!("[SAVE] post-restore display refresh submitted");
@@ -548,29 +563,7 @@ impl GameSession {
             }
         }
         self.loop_diag.report_if_due();
-        outcome
-    }
-    pub fn draw(&mut self) {
-        self.loop_diag.redraws = self.loop_diag.redraws.wrapping_add(1);
-        let draw_started = engine::Instant::now();
-        self.renderer.draw_frame();
-        self.loop_diag.draw_us = self
-            .loop_diag
-            .draw_us
-            .wrapping_add(draw_started.elapsed().as_micros());
-    }
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.renderer.resize(winit::dpi::PhysicalSize::new(width, height));
-    }
-    /// Android destroys the native surface on suspend; VM and GPU caches stay alive.
-    pub fn suspend_surface(&mut self) {
-        self.renderer.suspend_surface();
-    }
-    pub fn resume_surface(
-        &mut self,
-        window: std::sync::Arc<winit::window::Window>,
-    ) -> Result<(), String> {
-        self.renderer.resume_surface(window)
+        Ok(outcome)
     }
     pub fn suspend_audio(&mut self) {
         self.host.suspend_audio();

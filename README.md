@@ -145,7 +145,7 @@
 - `crates/formats/`：Majiro ARC / MJO / RCT / RC8 / SAV / MSS 解析
 - `crates/vm/`：脚本虚拟机与执行器
 - `crates/engine/`：VFS 与补丁挂载、行为档案、渲染、音频、文本与存储
-- `crates/shell/`：游戏会话与帧驱动
+- `crates/shell/`：游戏档案探测、无窗口 `CoreSession` 与保留原平台接口的 `GameSession`，详见[嵌入式使用](docs/core-session.md)
 - `crates/owarusekai/`、`crates/ruri/`、`crates/paradise/`：桌面程序入口（二进制 `owarusekai`、`ruri`、`paradise`）
 - `crates/platform-desktop/`、`crates/platform-web/`：桌面（winit + wgpu）与 WASM 浏览器后端
 - `android/`、`crates/android/`：Android 宿主工程与原生库（包 `majiro-android`，`libmajiro.so`）

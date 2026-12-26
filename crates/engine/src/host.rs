@@ -403,6 +403,7 @@ pub struct EngineHost {
     frontbuffer: u32,
     base_page: u32,
     clock_start: Instant,
+    external_clock_ms: Option<u32>,
     clock_timestamp_ms: i32,
     last_animation_update_ms: Option<i32>,
     clock_scale: f64,
@@ -640,6 +641,7 @@ impl EngineHost {
             frontbuffer: 0,
             base_page: 0,
             clock_start: Instant::now(),
+            external_clock_ms: None,
             clock_timestamp_ms: 0,
             last_animation_update_ms: None,
             clock_scale: 1.0,
@@ -1366,6 +1368,14 @@ impl EngineHost {
                 }
             })
     }
+    /// 复用引擎已有的逻辑画面合成，供嵌入宿主校验或兼容特殊混合。
+    /// 不更新动画，不含影片、视口偏移或高清显示层。
+    pub fn presented_pixels(&self) -> Option<Arc<Vec<u8>>> {
+        compose_presented_scene_snapshot(
+            self.presented_scene.as_ref()?, self.internal_w, self.internal_h,
+        ).map(|page| page.pixels)
+    }
+
     pub fn take_render_frame(&mut self) -> Option<RenderFrame> {
         if self.scene_dirty_freeze != 0 {
             return None;

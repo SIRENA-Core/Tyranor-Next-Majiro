@@ -57,7 +57,8 @@
 - `crates/formats/`：Majiro ARC（V1/V2/V3 与分卷）、MJO 脚本、RCT / RC8 图像、SAV / MSS / readmark 存档解析。
 - `crates/vm/`：脚本虚拟机、指令处理、IR 与等待逻辑。
 - `crates/engine/`：VFS 与补丁挂载（`vfs.rs`、`patch.rs`、`fontpatch.rs`）、行为档案（`profile.rs`、`profiles/*.toml`）、渲染与文本（`renderer.rs`、`text.rs`）、音频与影片接口（`audio.rs`、`video.rs`）、存储与启动（`storage.rs`、`boot.rs`）。
-- `crates/shell/`：游戏会话、输入与帧驱动（`lib.rs`）。
+- `crates/shell/`：游戏会话、输入与帧驱动（`lib.rs`）、游戏档案探测（`profile.rs`）与窗口包装（`window.rs`）。
+- `CoreSession` 不持有窗口和图形设备。修改调度时同步检查默认 `GameSession` 及 `cargo test --locked -p shell --no-default-features -j 2`，避免将 wgpu、winit 引回无窗口构建。
 - `crates/owarusekai/`、`crates/ruri/`、`crates/paradise/`：桌面程序入口，二进制名 `owarusekai`、`ruri`、`paradise`。
 - `crates/platform-desktop/`、`crates/platform-web/`：桌面（winit + wgpu）与 WASM 浏览器后端。
 - `tools/`：工程工具脚本（`build-android.ps1`、`build-android.sh`、`build-font.py`、`run_checks.py`、`perf_baseline.py`）。

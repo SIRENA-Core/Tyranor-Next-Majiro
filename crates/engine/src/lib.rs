@@ -19,6 +19,7 @@ pub mod char_restore;
 pub mod diag;
 pub mod engine_controls;
 pub mod fontpatch;
+#[cfg(feature = "renderer")]
 pub mod gpu;
 pub mod host;
 pub mod installed;
@@ -27,7 +28,9 @@ pub mod patch;
 pub mod platform_services;
 pub mod profile;
 pub mod render_model;
+#[cfg(feature = "renderer")]
 pub mod render_profile;
+#[cfg(feature = "renderer")]
 pub mod renderer;
 pub mod storage;
 pub mod text;
@@ -36,6 +39,7 @@ pub mod video;
 pub use boot::EngineBoot;
 pub use engine_controls::{AudioControls, EngineControls};
 pub use fontpatch::FontPatch;
+#[cfg(feature = "renderer")]
 pub use gpu::GpuContext;
 pub use host::EngineHost;
 pub use patch::{
@@ -45,6 +49,9 @@ pub use render_model::{
     PageColorMode, PageCopyMode, PageFillMode, PageOp, PagePoint, RenderFrame,
     RenderPage, RenderQuad,
 };
-pub use render_profile::{RenderProfileConfig, RenderProfileMode, RuntimeCpuTimings};
-pub use renderer::{present_viewport, Renderer};
+#[cfg(feature = "renderer")]
+pub use render_profile::{RenderProfileConfig, RenderProfileMode};
+pub use render_model::{present_viewport, RuntimeCpuTimings};
+#[cfg(feature = "renderer")]
+pub use renderer::Renderer;
 pub use vfs::Vfs;

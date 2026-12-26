@@ -28,11 +28,7 @@ impl RenderProfileConfig {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct RuntimeCpuTimings {
-    pub schedule_us: u128,
-    pub host_frame_us: u128,
-}
+pub use crate::render_model::RuntimeCpuTimings;
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct SubmitProfile {
     pub submit_id: u64,

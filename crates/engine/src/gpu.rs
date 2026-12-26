@@ -1,6 +1,6 @@
 use wgpu::util::DeviceExt;
-pub const INTERNAL_W: u32 = 1024;
-pub const INTERNAL_H: u32 = 576;
+pub use crate::profile::{INTERNAL_W, INTERNAL_H};
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {

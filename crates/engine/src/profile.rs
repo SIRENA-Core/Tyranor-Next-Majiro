@@ -5,6 +5,8 @@ use crate::engine_controls::{
     TextControls, VoiceControls, VoiceMarker,
 };
 use formats::save::SavLayout;
+pub const INTERNAL_H: u32 = 576;
+pub const INTERNAL_W: u32 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameplayFlags {
@@ -61,8 +63,8 @@ pub const fn layout_for_generation(save_generation: u8) -> SavLayout {
 const RECORD_OWARUSEKAI: ProfileRecord = ProfileRecord {
     bin_name: "owarusekai",
     title: "The end of the world, and happy birthday",
-    internal_w: crate::gpu::INTERNAL_W,
-    internal_h: crate::gpu::INTERNAL_H,
+    internal_w: INTERNAL_W,
+    internal_h: INTERNAL_H,
     sav: SavLayout::OWARUSEKAI,
     save_generation: 103,
     arc_priority: None,
@@ -100,8 +102,8 @@ const RECORD_RURI: ProfileRecord = ProfileRecord {
 const RECORD_PARADISE: ProfileRecord = ProfileRecord {
     bin_name: "paradise",
     title: "終わる世界と双子座のパラダイス",
-    internal_w: crate::gpu::INTERNAL_W,
-    internal_h: crate::gpu::INTERNAL_H,
+    internal_w: INTERNAL_W,
+    internal_h: INTERNAL_H,
     sav: SavLayout::FD,
     save_generation: 104,
     arc_priority: Some(

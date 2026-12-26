@@ -1,10 +1,17 @@
 use super::*;
 impl EngineHost {
+    /// 宿主传入排除暂停的累计时间。未设置时保留原平台时钟。
+    pub fn set_active_time(&mut self, elapsed: std::time::Duration) {
+        self.external_clock_ms = Some(elapsed.as_millis() as u32);
+    }
+    fn elapsed_ms(&self) -> u32 {
+        self.external_clock_ms.unwrap_or_else(|| self.clock_start.elapsed().as_millis() as u32)
+    }
     pub(super) fn get_timestamp_impl(&mut self) -> i32 {
         self.clock_timestamp_ms
     }
     pub(super) fn begin_scheduler_tick_impl(&mut self) {
-        let real = self.clock_start.elapsed().as_millis() as u32;
+        let real = self.elapsed_ms();
         self.clock_timestamp_ms = if self.clock_anchor_real_ms != 0 {
             let elapsed = real.wrapping_sub(self.clock_anchor_real_ms);
             self
@@ -19,7 +26,7 @@ impl EngineHost {
         self.snapshot_input_impl();
     }
     pub(super) fn set_native_time_scale_impl(&mut self, scale: f32) {
-        let real = self.clock_start.elapsed().as_millis() as u32;
+        let real = self.elapsed_ms();
         if scale == 1.0 {
             self.clock_offset_ms = (self.clock_timestamp_ms as u32).wrapping_sub(real)
                 as i32;
@@ -33,7 +40,7 @@ impl EngineHost {
         true
     }
     pub(super) fn normalize_scheduler_delta_impl(&mut self) {
-        let real = self.clock_start.elapsed().as_millis() as u32;
+        let real = self.elapsed_ms();
         let virtual_now = if self.clock_anchor_real_ms != 0 {
             let elapsed = real.wrapping_sub(self.clock_anchor_real_ms);
             self

@@ -211,3 +211,32 @@ pub struct RenderFrame {
     pub marks: Vec<FrameMark>,
 }
 
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct RuntimeCpuTimings {
+    pub schedule_us: u128,
+    pub host_frame_us: u128,
+}
+
+/// 计算保持原始宽高比居中呈现的物理视口 `(x, y, width, height)`。
+/// 渲染与输入坐标映射共用此函数，保证黑边居中与触摸/指针命中一致。
+pub fn present_viewport(
+    surface_size: (u32, u32),
+    internal_size: (u32, u32),
+) -> (f64, f64, f64, f64) {
+    let sw = f64::from(surface_size.0.max(1));
+    let sh = f64::from(surface_size.1.max(1));
+    let iw = f64::from(internal_size.0.max(1));
+    let ih = f64::from(internal_size.1.max(1));
+    if u64::from(surface_size.0.max(1)) * u64::from(internal_size.1.max(1))
+        == u64::from(surface_size.1.max(1)) * u64::from(internal_size.0.max(1))
+    {
+        return (0.0, 0.0, sw, sh);
+    }
+    let scale = (sw / iw).min(sh / ih);
+    let vw = (iw * scale).clamp(1.0, sw);
+    let vh = (ih * scale).clamp(1.0, sh);
+    let vx = ((sw - vw) * 0.5).max(0.0);
+    let vy = ((sh - vh) * 0.5).max(0.0);
+    (vx, vy, vw, vh)
+}

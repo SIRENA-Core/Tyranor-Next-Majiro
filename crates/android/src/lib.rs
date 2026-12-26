@@ -3,5 +3,5 @@ mod android;
 pub mod launch_settings;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod patch_select;
-pub mod profile;
+pub use shell::profile;
 pub mod touch;

@@ -28,6 +28,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'launch contract test compilation failed' }
           & "$env:JAVA_HOME/bin/java.exe" -cp target/profile-tests com.tyranor.next.majiro.MajiroLaunchRequestTest
           if ($LASTEXITCODE -ne 0) { throw 'launch request checks failed' }
+      - run: cargo test --locked -p shell --no-default-features -j 2
       - run: cargo test --workspace --locked -j 2
       - run: cargo build --locked -j 2 --bin owarusekai --bin ruri --bin paradise
   wasm:
