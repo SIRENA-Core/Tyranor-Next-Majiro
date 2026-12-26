@@ -261,6 +261,13 @@ impl AudioBackend {
             sav_layout: SavLayout::OWARUSEKAI,
         }
     }
+    pub(super) fn set_output(&mut self, output: Arc<dyn AudioOutBackend>) {
+        if self.output_open || self.suspended {
+            self.stop_all();
+        }
+        self.audio_out = output;
+        self.output_error_reported = false;
+    }
     pub fn with_controls(controls: &EngineControls) -> Self {
         let mut backend = Self::new();
         backend.set_controls(controls);
@@ -1489,7 +1496,11 @@ fn start_node(
     node.requested_secondary = secondary_name.to_vec();
     node.looped = looped;
     let Some(primary) = resolve_audio(vfs, primary_name, extensions) else {
-        eprintln!("[AUDIO] file not found: {:?}", String::from_utf8_lossy(primary_name));
+        let stem = primary_name.split(|&b| b == 0).next().unwrap_or_default();
+        eprintln!(
+            "[AUDIO] missing clip {:?} (VFS extensions {:?})",
+            SHIFT_JIS.decode(stem).0, extensions
+        );
         node.resolved.clear();
         node.resolved_secondary.clear();
         return false;
@@ -1689,6 +1700,20 @@ mod tests {
         audio.sound_set_volume(0, 1000);
         let observed = *gain.lock().unwrap();
         assert!((observed - 1.0).abs() < 1e-6, "observed {observed}");
+    }
+    #[test]
+    fn nul_terminated_effects_require_matching_audio_assets() {
+        let vfs = Vfs::from_memory(vec![
+            ("on.wav".to_string(), vec![1]),
+            ("push.ogg".to_string(), vec![2]),
+            ("other_on.wav".to_string(), vec![3]),
+            ("hover.png".to_string(), vec![4]),
+        ]).unwrap();
+        let lookup = |name: &[u8]| resolve_audio_name(&vfs, name, &DEFAULT_AUDIO_EXTENSIONS);
+        assert_eq!(lookup(b"on\0"), Some(b"on.wav".to_vec()));
+        assert_eq!(lookup(b"push\0"), Some(b"push.ogg".to_vec()));
+        assert_eq!(lookup(b"hover\0"), None);
+        assert_eq!(lookup(b"other\0"), None);
     }
     #[test]
     fn resolve_audio_name_uses_configured_extension_order() {

@@ -702,6 +702,12 @@ impl EngineHost {
         self.sav_layout = layout;
         self.audio.set_sav_layout(layout);
     }
+    /// Select a private output before bootstrapping this host. Other sessions
+    /// and the platform's installed default output are unaffected.
+    pub fn with_audio_output(mut self, output: Arc<dyn crate::audio_out::AudioOutBackend>) -> Self {
+        self.audio.set_output(output);
+        self
+    }
     pub fn suspend_audio(&mut self) {
         self.audio.suspend_audio();
     }
