@@ -31,3 +31,11 @@ MAJIRO_FONT="$PWD/android/app/src/main/assets/fonts/NotoSansJP-Regular.ttf" \
 回注时先由宿主校验会话和序号，在会话线程调用 `dialogue_frame(Some(text), rgba)`。该方法对最近一次呈现的逻辑页面副本排版纯文本，可选返回合成像素。它不调度 VM，不改变历史、游标、原始画面或脚本控制码。后续帧由宿主按当前序号决定是否继续显示译文，传 None 恢复原画面。支持直接绘制及等尺寸单次中转的对白页，译文受原框和字体限制。模拟器窗口、高清显示层及脚本自绘选择项沿用游戏原始内容。
 
 本地样本可用上面的环境变量运行 `cargo test --locked -p shell --no-default-features -j 2 --test core dialogue_redraw -- --ignored`，该测试使用 800×600 样本的开始按钮坐标。
+
+## 嵌入式检查点
+
+`CoreSession::checkpoint()` 在脚本已提供原生保存点且存在可用逻辑画面时返回 MJC1 字节。不可保存时返回 None，宿主应保留已有槽位。检查点包含脚本生成的 SAV、系统变量、已读记录、已看图片标记和最近一次原始逻辑呈现，保留可见页、精灵与可选对白背景。宿主另行管理游戏及版本标识、活动时间、输入坐标、槽位、缩略图与完整性校验。负载包含游戏数据，只保存在私有存储，限可信来源。
+
+使用新的 EngineHost 和独立音频输出调用 `CoreSession::from_checkpoint`。它在内存存储中载入系统数据，执行初始化入口以注册回调与常驻资源，校验原生脚本帧并调度 HOT_RESET。提交前保留原会话，成功后用 `dialogue_frame(None, rgba)` 立即交付存档原画面，再由正常 advance 执行脚本重建。实际续玩位置遵循脚本最近的原生保存点，打字进度、过场或声音可能从该点重播。影片期间不支持捕获。该容器仅用于嵌入式宿主，Android 继续使用既有文件与侧车协议。
+
+通过上文的游戏路径和字体变量运行 `cargo test --locked -p shell --no-default-features -j 2 --test core checkpoint_story -- --ignored`，在同一剧情位置检查重建画面、翻译副本与后续正文。

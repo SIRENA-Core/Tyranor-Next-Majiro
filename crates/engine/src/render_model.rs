@@ -173,6 +173,7 @@ pub struct RenderMovieFrame {
     pub output_height: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct RenderQuad {
     pub page: u32,
     pub x: f32,

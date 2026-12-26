@@ -23,6 +23,7 @@ pub struct PresentationText {
     pub pixels: Vec<u8>,
 }
 #[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FontStyle {
     size: i32,
     width: i32,
@@ -172,6 +173,7 @@ struct PendingGlyph {
     script: FontScript,
 }
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct DialogSnapshot {
     target_page: u32,
     base_x: i32,

@@ -1,6 +1,7 @@
 use engine::profile::GameProfile;
 use engine::{EngineBoot, EngineHost, RenderFrame, RuntimeCpuTimings};
 pub mod profile;
+mod checkpoint;
 #[cfg(feature = "renderer")]
 mod window;
 #[cfg(feature = "renderer")]

@@ -1,9 +1,11 @@
 //! Opt-in logical dialogue for embedded hosts. Keep the native console,
 //! history and the typewriter's source and destination pixels untouched.
 use super::*;
+mod checkpoint;
 use crate::text::DialogSnapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Dialogue {
     pub sequence: u64,
     pub script: String,

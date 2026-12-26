@@ -177,6 +177,20 @@ impl RestoreBridge {
     }
 }
 impl Vm {
+    /// Use only the checkpoint produced by the script's save instruction.
+    /// Arbitrary scheduler boundaries do not have a native resume address.
+    pub fn embedded_save(&self) -> Option<(&SavFile, MssFile, Vec<formats::save::ReadmarkRecord>)> {
+        Some((self.pending_save_snapshot.as_ref()?, self.snapshot_system_file(), self.snapshot_readmarks()))
+    }
+
+    pub fn restore_embedded_save<H: Host>(&mut self, host: &mut H, save: SavFile) -> Result<(), VmError> {
+        self.queue_save_restore(save.clone());
+        self.apply_pending_save_restore(host)?;
+        // Allow re-saving before the next script checkpoint.
+        self.pending_save_snapshot = Some(save);
+        Ok(())
+    }
+
     pub(crate) fn capture_save_snapshot(&mut self) {
         let Some((frames, stack_values, thread_values, thread_keys)) = self
             .root_save_context() else {
