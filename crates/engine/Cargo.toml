@@ -6,6 +6,7 @@ description = "Majiro Engine runtime: scene, resource manager, renderer, audio, 
 
 [features]
 default = ["renderer"]
+session-video = []
 renderer = ["dep:wgpu", "dep:winit", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]

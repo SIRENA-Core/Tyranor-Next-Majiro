@@ -335,7 +335,28 @@ pub struct MovieTarget {
     pub width: i32,
     pub height: i32,
 }
+/// 会话线程驱动。路径和区间由引擎解析，等待、跳过和页面生命周期仍归 VM 与宿主。
+#[cfg(feature = "session-video")]
+pub trait MovieDriver {
+    fn play(
+        &mut self,
+        path: PathBuf,
+        target: MovieTarget,
+        range: MoviePlaybackRange,
+        texture: bool,
+    ) -> bool;
+    fn set_volume(&mut self, volume: i32);
+    /// 非阻塞推进，返回画面是否改变。
+    fn poll(&mut self) -> bool;
+    fn is_active(&self) -> bool;
+    fn is_texture_mode(&self) -> bool;
+    fn video_size(&self) -> Option<(u32, u32)>;
+    fn frame(&self) -> Option<RenderMovieFrame>;
+    fn cleanup(&mut self) -> bool;
+}
 pub struct MoviePlayer {
+    #[cfg(feature = "session-video")]
+    pub(crate) driver: Option<Box<dyn MovieDriver>>,
     volume: i32,
     next_revision: u64,
     session: Option<MovieSession>,
@@ -349,6 +370,8 @@ impl Default for MoviePlayer {
 impl MoviePlayer {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "session-video")]
+            driver: None,
             volume: UNITY_VOLUME,
             next_revision: 1,
             session: None,
@@ -357,6 +380,10 @@ impl MoviePlayer {
     }
     pub fn set_volume(&mut self, value: i32) {
         self.volume = value.clamp(0, UNITY_VOLUME);
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &mut self.driver {
+            return driver.set_volume(self.volume);
+        }
         if let Some(stream) = self
             .session
             .as_ref()
@@ -396,6 +423,10 @@ impl MoviePlayer {
             return false;
         };
         self.cleanup();
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &mut self.driver {
+            return driver.play(path, target, range, texture_mode);
+        }
         let player_range = {
             #[cfg(target_arch = "wasm32")]
             {
@@ -424,6 +455,10 @@ impl MoviePlayer {
         true
     }
     pub fn poll(&mut self, audio: &mut AudioBackend) -> bool {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &mut self.driver {
+            return driver.poll();
+        }
         let (mut changed, restart) = {
             let Some(session) = self.session.as_mut() else {
                 return false;
@@ -606,22 +641,42 @@ impl MoviePlayer {
         (self.is_active(), changed)
     }
     pub fn is_active(&self) -> bool {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &self.driver {
+            return driver.is_active();
+        }
         self.session.as_ref().is_some_and(|session| {
             !session.completed && !session.failed
         })
     }
     pub fn is_texture_mode(&self) -> bool {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &self.driver {
+            return driver.is_texture_mode();
+        }
         self.session.as_ref().is_some_and(|session| session.texture_mode)
     }
     pub fn texture_frame(&self) -> Option<RenderMovieFrame> {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &self.driver {
+            return driver.frame().filter(|_| driver.is_texture_mode());
+        }
         self.texture_frame.clone()
     }
     pub fn video_size(&self) -> Option<(u32, u32)> {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &self.driver {
+            return driver.video_size();
+        }
         let session = self.session.as_ref()?;
         (session.video_width > 0 && session.video_height > 0)
             .then_some((session.video_width, session.video_height))
     }
     pub fn wait_ready(&mut self, timeout: Duration) -> Option<(u32, u32)> {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &mut self.driver {
+            return driver.video_size();
+        }
         let deadline = Instant::now() + timeout;
         loop {
             let session = self.session.as_mut()?;
@@ -651,9 +706,17 @@ impl MoviePlayer {
         self.session.as_ref().is_some_and(|session| session.audio_stream.is_some())
     }
     pub fn current_frame(&self) -> Option<RenderMovieFrame> {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &self.driver {
+            return driver.frame().filter(|_| !driver.is_texture_mode());
+        }
         self.session.as_ref().and_then(|session| session.current_frame.clone())
     }
     pub fn cleanup(&mut self) -> bool {
+        #[cfg(feature = "session-video")]
+        if let Some(driver) = &mut self.driver {
+            return driver.cleanup();
+        }
         let had_overlay = self
             .session
             .as_ref()

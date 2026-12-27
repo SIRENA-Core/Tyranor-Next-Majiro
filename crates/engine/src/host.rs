@@ -705,6 +705,12 @@ impl EngineHost {
         self.sav_layout = layout;
         self.audio.set_sav_layout(layout);
     }
+    /// 在启动前注入会话独占的影片播放器。默认构建继续使用原生平台后端。
+    #[cfg(feature = "session-video")]
+    pub fn with_movie_driver(mut self, driver: Box<dyn crate::video::MovieDriver>) -> Self {
+        self.movie.driver = Some(driver);
+        self
+    }
     /// Select a private output before bootstrapping this host. Other sessions
     /// and the platform's installed default output are unaffected.
     pub fn with_audio_output(mut self, output: Arc<dyn crate::audio_out::AudioOutBackend>) -> Self {

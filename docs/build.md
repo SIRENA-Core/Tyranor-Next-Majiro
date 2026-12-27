@@ -79,3 +79,14 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
 推送 `main` 会触发常规 CI。正式发布须另获明确授权，从 `main` 手动运行 **Build and test** 工作流并传入未使用的 `release_tag`（`v<主版本>.<次版本>.<修订号>`）。工作流核对分支为 `main`、标签格式与标签不存在，核对 [`android/app/build.gradle.kts`](../android/app/build.gradle.kts) 的 `versionName` 行与 [`CHANGELOG.md`](../CHANGELOG.md) 的 `## <版本>（` 同版本段，截取该段作为发布说明；用仓库 secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）经 `zipalign` / `apksigner` 签名并验签，用 `aapt2 dump badging` 核对包名、`versionCode` / `versionName` 与 `arm64-v8a`、`x86_64` 双 ABI，最后发布 `Tyranor-Next-Majiro.apk`、`SHA256SUMS.txt`、`LICENSE`、`NOTICE`。复核标签、资产与校验值，不分发本机构建。
 
 发版前先递增 `android/app/build.gradle.kts` 的 `versionCode` / `versionName`，并在 `CHANGELOG.md` 顶部新增 `## <版本>（versionCode <n>）` 条目（全角括号），保持二者一致。
+
+## 无窗口会话的影片接口
+
+启用 `engine/session-video` 后，宿主可在创建 CoreSession 前调用 `EngineHost::with_movie_driver` 注入独立的 `MovieDriver`。引擎负责查找影片、校验区间、解释等待和跳过条件、创建和刷新纹理页。驱动在会话线程上管理解码、音量和时钟，轮询时不得阻塞等待下一帧。输出新画面时递增 revision，纹理模式下应在启动时提供视频尺寸。宿主在播放期间需持续推进会话。全屏和纹理影片沿用同一个原生槽位。
+
+此功能默认关闭，Android、桌面和 Web 原有播放器无需注入。会话驱动允许使用线程内对象，启用时应将宿主保留在创建线程。
+
+```sh
+cargo test --locked -p engine --no-default-features --features session-video --test session_movie -j 2
+cargo test --locked -p shell --no-default-features --features engine/session-video -j 2
+```
